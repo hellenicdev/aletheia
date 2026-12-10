@@ -250,6 +250,11 @@ describe("x mention bot", () => {
     };
     expect(xBotReady({ ...ready, X_BOT_ENABLED: "false" })).toBe(false);
     await expect(runXBot({ ...ready, X_BOT_ENABLED: "false" }, { fetchImpl })).resolves.toBeNull();
+    const absent: Env = { ...ready };
+    delete absent.X_BOT_ENABLED;
+    expect(xBotReady(absent)).toBe(false);
+    expect(xBotReady({ ...ready, X_BOT_ENABLED: undefined })).toBe(false);
+    await expect(runXBot(absent, { fetchImpl })).resolves.toBeNull();
     await expect(runXBot({ ...ready, X_API_SECRET: "" }, { fetchImpl })).resolves.toBeNull();
   });
 
@@ -363,6 +368,40 @@ describe("x mention bot", () => {
     const next = await runXBot(ready, { fetchImpl, cache, state, now: () => 1, analyze: async () => { throw new Error("analyzed"); } });
     expect(posts).toEqual([]);
     expect(next?.replied).toContain("100");
+  });
+
+  it("treats a missing or invalid fresh cap as 0", async () => {
+    const cases: Array<string | undefined> = [undefined, "", "  ", "nope", "-1", "1.5"];
+    for (const cap of cases) {
+      let analyzed = 0;
+      let posts = 0;
+      const env: Env = { ...ready };
+      if (cap === undefined) delete env.X_BOT_DAILY_CAP;
+      else env.X_BOT_DAILY_CAP = cap;
+      const fetchImpl: typeof fetch = async (_input, init) => {
+        if ((init?.method ?? "GET") === "POST") posts += 1;
+        return Response.json({
+          data: [mention({ entities: { urls: [{ expanded_url: "https://apnews.com/a" }] } })],
+        });
+      };
+      const next = await runXBot(env, {
+        fetchImpl,
+        cache: { async get() { return null; }, async put() {} },
+        state: emptyXBot(1),
+        now: () => 1,
+        analyze: async () => {
+          analyzed += 1;
+          return report();
+        },
+      });
+      expect({ cap, analyzed, posts, fresh: next?.fresh, replied: next?.replied }).toEqual({
+        cap,
+        analyzed: 0,
+        posts: 0,
+        fresh: 0,
+        replied: ["100"],
+      });
+    }
   });
 
   it("reserves a fresh analysis on the shared gate as x:<author>", async () => {

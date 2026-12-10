@@ -6,3 +6,7 @@ TAVILY_API_KEY=
 # Optional. wrangler.toml already sets these; an empty value is ignored.
 # OPENAI_BASE_URL=https://api.reflection.ai/openai/v1
 # OPENAI_MODEL=Beam-501B-A23B
+# X mention bot. Production sets these with `npx wrangler secret put`.
+# They are not in wrangler.toml. Omit both: the bot stays off and the fresh cap is 0.
+# X_BOT_ENABLED=true
+# X_BOT_DAILY_CAP=0

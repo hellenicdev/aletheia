@@ -73,7 +73,7 @@ A run often takes 17–44 seconds. The progress row shows the current stage and 
 
 ## X mention bot (off)
 
-The cron is deployed and disabled. Leave `X_BOT_ENABLED` as `"false"` for the meetup. While it is false, or while any X secret or `X_BOT_USER_ID` / `X_BOT_HANDLE` is empty, the job makes **no** X API calls.
+The cron is deployed and stays off until the secret `X_BOT_ENABLED` is `"true"`. For the meetup, leave that secret unset or set it to `"false"`. While it is not `"true"`, or while any X secret or `X_BOT_USER_ID` / `X_BOT_HANDLE` is empty, the job makes **no** X API calls.
 
 To turn it on later, after X has approved an AI reply bot in writing:
 
@@ -82,8 +82,8 @@ To turn it on later, after X has approved an AI reply bot in writing:
 3. From the **bot** account, authorise that app with Read and write, and copy that account's access token and secret. Do not use a personal token.
 4. Set `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`, and `X_ACCESS_SECRET` as worker secrets. Set `X_BOT_USER_ID` and `X_BOT_HANDLE` as vars.
 5. Put a spending limit on the X pay-per-use credits.
-6. Keep `X_BOT_DAILY_CAP` at `0` until a cache-only rehearsal looks right. At `0` the bot replies only when the article URL is already in the analysis cache (no search). A higher cap **spends search credits** on misses and shares the site's Tavily daily and monthly limits.
-7. Set `X_BOT_ENABLED` to `"true"`.
+6. Set the secret `X_BOT_DAILY_CAP` with `npx wrangler secret put X_BOT_DAILY_CAP` from `backend/`. Leave it unset, or set it to `0`, until a cache-only rehearsal looks right. Absent, blank, or invalid is `0`: the bot replies only when the article URL is already in the analysis cache (no search). A higher cap **spends search credits** on misses and shares the site's Tavily daily and monthly limits.
+7. Set the secret `X_BOT_ENABLED` to `"true"` with `npx wrangler secret put X_BOT_ENABLED`. Do not put either name in `wrangler.toml` `[vars]`. A Git deploy would overwrite those values and turn the bot off.
 
 `stop`, `unsubscribe`, or `σταμάτα` (alone, after the @mention and any link) stores that account under `xbot_optout` and confirms once. `start` removes it. Opted-out accounts get no reply and no analysis. A mention with no article link gets no reply. The full report link is `https://hellenicdev.eu/aletheia/?url=` (or `/el/?url=`). If that URL is not cached, the page only prefills it. Replies are one post: a short score, claim lines, the report link, a HellenicDev credit, a Ko-fi link, and a short opt-out line.
 

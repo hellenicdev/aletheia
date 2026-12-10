@@ -169,9 +169,9 @@ Extraction prefers the article body (AP, WordPress, the Onion, BBC, the Guardian
 
 ## X mention bot
 
-The worker has a cron every two minutes that can reply when someone mentions the bot and the post contains an article link. It ships **off**. `X_BOT_ENABLED` is `"false"`, so the cron returns immediately and does not call the X API.
+The worker has a cron every two minutes that can reply when someone mentions the bot and the post contains an article link. It stays **off** until the secret `X_BOT_ENABLED` is the exact string `"true"`. If that secret is absent, blank, or any other value, the cron returns immediately and does not call the X API.
 
-The bot uses the same analysis pipeline and the same URL cache as the site. A cache hit does not spend search credits. A fresh analysis shares the site's daily and monthly Tavily caps, keyed as `x:<author id>`, and is also limited by `X_BOT_DAILY_CAP` (default `0`, so a miss stays silent). Replies are capped per person and per day. Greek posts use the `/el` cache key and link to `/aletheia/el/?url=`.
+The bot uses the same analysis pipeline and the same URL cache as the site. A cache hit does not spend search credits. A fresh analysis shares the site's daily and monthly Tavily caps, keyed as `x:<author id>`, and is also limited by the secret `X_BOT_DAILY_CAP`. If that secret is absent, blank, or not a non-negative integer, the cap is `0` and a cache miss stays silent. Replies are capped per person and per day. Greek posts use the `/el` cache key and link to `/aletheia/el/?url=`.
 
 State (the mention cursor, reply ids, per-user counts, and any older denylist) is stored on the existing global `TavilyCredits` Durable Object under the key `xbot`. Opted-out account ids live on that same object under `xbot_optout`. There is no new Durable Object class and no new migration.
 
@@ -185,10 +185,21 @@ Secrets, set yourself with `npx wrangler secret put` from `backend/`:
 | `X_API_SECRET` | Consumer secret |
 | `X_ACCESS_TOKEN` | Access token for the bot account |
 | `X_ACCESS_SECRET` | Access token secret |
+| `X_BOT_ENABLED` | `"true"` turns the mention cron on. Absent or any other value keeps it off |
+| `X_BOT_DAILY_CAP` | Fresh analyses per UTC day. Absent, blank, or invalid is `0` (cache hits only) |
 
-Vars in `wrangler.toml` (not secrets): `X_BOT_USER_ID`, `X_BOT_HANDLE`, `X_BOT_ENABLED`, `X_BOT_DAILY_CAP`, `X_BOT_PER_USER_DAILY`, `X_BOT_MAX_REPLIES_DAILY`.
+`X_BOT_ENABLED` and `X_BOT_DAILY_CAP` are secrets, not `[vars]`. A value in `wrangler.toml` is uploaded on every Git deploy and would overwrite the dashboard. From `backend/`:
 
-Before turning `X_BOT_ENABLED` to `"true"`: create the bot account and set the Automated label, authorise the `@hellenicdev` app `hellenicdev-aletheia` with Read and write **from the bot account** so the access token belongs to the bot, and obtain X's written approval for an AI reply bot. Pay-per-use X credits and a spending limit are required. Raising `X_BOT_DAILY_CAP` above `0` spends search credits on cache misses. A shared report link `?url=` only displays a result that is already cached; otherwise the URL is filled in and waits for a click.
+```bash
+npx wrangler secret put X_BOT_ENABLED
+npx wrangler secret put X_BOT_DAILY_CAP
+```
+
+If `X_BOT_ENABLED` is not `"true"`, the bot stays off. If `X_BOT_DAILY_CAP` is absent or invalid, the fresh-analysis cap stays `0`.
+
+Vars in `wrangler.toml` (not secrets): `X_BOT_USER_ID`, `X_BOT_HANDLE`, `X_BOT_PER_USER_DAILY`, `X_BOT_MAX_REPLIES_DAILY`.
+
+Before setting the secret `X_BOT_ENABLED` to `"true"`: create the bot account and set the Automated label, authorise the `@hellenicdev` app `hellenicdev-aletheia` with Read and write **from the bot account** so the access token belongs to the bot, and obtain X's written approval for an AI reply bot. Pay-per-use X credits and a spending limit are required. Setting `X_BOT_DAILY_CAP` above `0` spends search credits on cache misses. A shared report link `?url=` only displays a result that is already cached; otherwise the URL is filled in and waits for a click.
 
 ## Honesty limits
 

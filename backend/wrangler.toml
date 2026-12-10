@@ -6,6 +6,8 @@ compatibility_date = "2026-10-01"
 #   npx wrangler secret put OPENAI_API_KEY
 #   npx wrangler secret put FIRECRAWL_API_KEY
 #   npx wrangler secret put TAVILY_API_KEY
+#   npx wrangler secret put X_BOT_ENABLED
+#   npx wrangler secret put X_BOT_DAILY_CAP
 [vars]
 OPENAI_BASE_URL = "https://api.reflection.ai/openai/v1"
 OPENAI_MODEL = "Beam-501B-A23B"
@@ -16,10 +18,10 @@ RATE_LIMIT_WINDOW_SEC = "600"
 # refused when the next reservation would pass either cap.
 TAVILY_DAILY_CREDITS = "120"
 TAVILY_MONTHLY_CREDITS = "950"
-# The mention cron is installed but does nothing until X_BOT_ENABLED is "true"
-# and the X secrets below are set. Cap 0 still allows cache-hit replies only.
-X_BOT_ENABLED = "false"
-X_BOT_DAILY_CAP = "0"
+# X_BOT_ENABLED and X_BOT_DAILY_CAP are secrets, not [vars]. A Git deploy
+# overwrites [vars] and would turn the bot off. Set them with the commands
+# above. Absent X_BOT_ENABLED leaves the cron off. Absent or invalid
+# X_BOT_DAILY_CAP is 0, so only cache-hit replies run.
 X_BOT_PER_USER_DAILY = "3"
 X_BOT_MAX_REPLIES_DAILY = "30"
 X_BOT_USER_ID = "2115409689869475840"

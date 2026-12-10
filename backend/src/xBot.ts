@@ -31,6 +31,7 @@ export interface XBotDeps {
 }
 
 export function xBotReady(env: Env): boolean {
+  // The enable flag is a secret. Missing, blank, or anything other than "true" stays off.
   if (env.X_BOT_ENABLED !== "true") return false;
   return [env.X_API_KEY, env.X_API_SECRET, env.X_ACCESS_TOKEN, env.X_ACCESS_SECRET, env.X_BOT_USER_ID, env.X_BOT_HANDLE].every(
     (value) => Boolean(value?.trim()),
@@ -88,6 +89,7 @@ interface Caps {
 
 function botCaps(env: Env): Caps {
   return {
+    // Secret. Absent, blank, or not a non-negative integer is 0.
     fresh: nonNegative(env.X_BOT_DAILY_CAP, 0),
     perUser: nonNegative(env.X_BOT_PER_USER_DAILY, 3),
     replies: nonNegative(env.X_BOT_MAX_REPLIES_DAILY, 30),
