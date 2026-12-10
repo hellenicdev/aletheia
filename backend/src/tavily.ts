@@ -7,6 +7,13 @@ import { capOutbound, deadlineReached, fetchSignal, isDeadline, raceAbort, readB
 import { currentPipelineCache, type ResultCache } from "./persistentCache";
 import { PIPELINE_VERSION } from "./version";
 import { UpstreamError, redactSecret } from "./errors";
+
+export interface TavilyHold {
+  release(): void | Promise<void>;
+}
+
+/** Called only when a fresh Tavily HTTP request is about to be sent. */
+export type TavilySpend = () => Promise<TavilyHold>;
 import { logEvent } from "./log";
 
 const TAVILY_API = "https://api.tavily.com";
@@ -67,6 +74,8 @@ export async function searchTavily(options: {
   bypassCache?: boolean;
   /** Cache API reads and writes count as subrequests. Omit when the budget cannot spare them. */
   charge?: (op: "read" | "write") => boolean;
+  /** Fresh network calls only. Cache hits do not spend. */
+  spend?: TavilySpend;
 }): Promise<EvidenceItem[]> {
   const query = options.query.trim().slice(0, 360);
   if (!query) return [];
@@ -96,7 +105,7 @@ export async function searchTavily(options: {
     include_answer: false,
     include_raw_content: includeRaw,
   };
-  const text = await postTavily(
+  const text = await postTavilyPaid(
     `${TAVILY_API}/search`,
     payload,
     options.apiKey,
@@ -104,6 +113,7 @@ export async function searchTavily(options: {
     capOutbound(options.timeoutMs),
     options.signal,
     options.gate,
+    options.spend,
   );
   const stored = sortHits(readStoredHits(text)).slice(0, limit);
   if (!options.bypassCache) {
@@ -120,12 +130,14 @@ export async function extractTavily(options: {
   timeoutMs?: number;
   signal?: AbortSignal;
   gate?: TavilyGate;
+  /** Fresh network calls only. */
+  spend?: TavilySpend;
 }): Promise<{ title: string | null; text: string; finalUrl: string; ignoredLines: number; raw: string }> {
   if (options.gate?.block) {
     const block = options.gate.block;
     throw new UpstreamError("tavily", block.status, block.detail);
   }
-  const text = await postTavily(
+  const text = await postTavilyPaid(
     `${TAVILY_API}/extract`,
     { urls: [options.url], extract_depth: "basic" },
     options.apiKey,
@@ -133,6 +145,7 @@ export async function extractTavily(options: {
     capOutbound(options.timeoutMs),
     options.signal,
     options.gate,
+    options.spend,
   );
   let parsed: unknown;
   try {
@@ -153,6 +166,29 @@ export async function extractTavily(options: {
   const fallback = cleaned.text.trim() ? cleaned : cleanupArticle(original);
   const finalUrl = typeof first.url === "string" && /^https?:\/\//i.test(first.url) ? first.url : options.url;
   return { title, text: fallback.text, finalUrl, ignoredLines: fallback.ignoredLines, raw: original };
+}
+
+/** Charges one credit, then refunds it when the request never gets an HTTP response. */
+async function postTavilyPaid(
+  url: string,
+  payload: Record<string, unknown>,
+  apiKey: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  gate: TavilyGate | undefined,
+  spend: TavilySpend | undefined,
+): Promise<string> {
+  if (signal?.aborted) throw deadlineReached();
+  const hold = spend ? await spend() : null;
+  try {
+    return await postTavily(url, payload, apiKey, fetchImpl, timeoutMs, signal, gate);
+  } catch (error) {
+    if (hold && error instanceof UpstreamError && (error.status === null || error.status === 0)) {
+      await hold.release();
+    }
+    throw error;
+  }
 }
 
 async function postTavily(

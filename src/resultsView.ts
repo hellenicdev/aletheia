@@ -7,6 +7,11 @@ export type ClaimFilter = "all" | Label;
 
 export type ClaimSort = "reading" | "verdict" | "confidence";
 
+/** True when a finished report still has claims the search cap left unchecked. */
+export function canCheckRemaining(segments: { label: string }[], sample = false): boolean {
+  return !sample && segments.some((segment) => segment.label === "Not checked");
+}
+
 /** Problems first, then supported claims, then commentary. Not checked is not a verdict. */
 const VERDICT_RANK: Record<Label, number> = {
   False: 0,

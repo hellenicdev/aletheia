@@ -45,7 +45,8 @@ import { resolveConfig } from "./config";
 import { HttpError, UpstreamError } from "./errors";
 import { logEvent } from "./log";
 import { fetchArticle } from "./extract";
-import { createTavilyGate, searchTavily } from "./tavily";
+import { isCreditDenied } from "./rateLimit";
+import { createTavilyGate, searchTavily, type TavilySpend } from "./tavily";
 import { resolveFetch } from "./runtime";
 import { completeJson } from "./llm";
 import { LIMITS } from "./limits";
@@ -104,6 +105,8 @@ export interface AnalyzeDeps {
   subrequestLimit?: number;
   /** Test hook. Production caps the segmentation call at the outbound fetch timeout. */
   segmentTimeoutMs?: number;
+  /** Fresh Tavily search or extract. Cache hits do not call it. A refusal throws CreditDenied. */
+  spendTavily?: TavilySpend;
 }
 
 interface DraftSegment {
@@ -162,6 +165,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
     providerGate,
     tavilyKey,
     tavilyGate,
+    deps.spendTavily,
   );
   stage("ingest", "done");
   deps.onPreview?.({
@@ -215,6 +219,8 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
   let searchAttempts = 0;
   let searchErrors = 0;
   let searchProvider: "firecrawl" | "tavily" | null = null;
+  const creditSkipped = new Set<string>();
+  let creditLimit: "tavily_daily" | "tavily_monthly" | null = null;
 
   if (providerGate.block) providerReason = providerReason ?? outageFromStatus(providerGate.block.status);
   const tavilyAvailable = () => Boolean(tavilyKey) && tavilyGate.block === null;
@@ -351,6 +357,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
               firecrawlGate: providerGate,
               tavilyGate,
               deadline: Math.min(deadline, evidenceDeadline),
+              spend: deps.spendTavily,
             });
             if (found.provider === "tavily") foundProvider = "tavily";
             else if (foundProvider !== "tavily") foundProvider = "firecrawl";
@@ -387,6 +394,16 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
                 : null,
         );
       } catch (error) {
+        if (isCreditDenied(error)) {
+          searchAttempts = Math.max(0, searchAttempts - 1);
+          creditLimit = error.code;
+          for (let cursor = index; cursor < selected.length; cursor += 1) {
+            const skipped = selected[cursor];
+            if (skipped) creditSkipped.add(skipped.id);
+          }
+          searchDegraded = true;
+          break;
+        }
         remember(warnings, error, "search");
         searchDegraded = true;
         searchErrors += 1;
@@ -424,7 +441,10 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
   const verified = new Map<string, SegmentResult>();
   const toVerify = segmented.segments.filter(
     (segment) =>
-      isSearchable(segment.claimType) && !overBudget.has(segment.id) && !searchFailed.has(segment.id),
+      isSearchable(segment.claimType) &&
+      !overBudget.has(segment.id) &&
+      !searchFailed.has(segment.id) &&
+      !creditSkipped.has(segment.id),
   );
   const skippedForEvidence = toVerify.filter(
     (segment) => searchEnabled && echoOnly.has(segment.id),
@@ -542,7 +562,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
       verified.set(segment.id, unverifiedSegment(segment, uiLanguage, searchEnabled, "search_failed"));
       continue;
     }
-    if (overBudget.has(segment.id)) {
+    if (overBudget.has(segment.id) || creditSkipped.has(segment.id)) {
       if (segment.claimType === "opinion" || segment.claimType === "rhetorical") {
         const opinion = segment.claimType === "opinion";
         verified.set(
@@ -649,8 +669,8 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
     confidence: segment.confidence,
     hasValidSource: segment.sources.length > 0,
     tone: blendTone(segment.text, rhetoricOf(segment.label, draftById.get(segment.id)?.claimType)),
-    inCoverage: segment.label !== "Not checked" && !overBudget.has(segment.id),
-    countsAsGap: overBudget.has(segment.id),
+    inCoverage: segment.label !== "Not checked" && !overBudget.has(segment.id) && !creditSkipped.has(segment.id),
+    countsAsGap: overBudget.has(segment.id) || creditSkipped.has(segment.id),
     countsTowardScore: segment.label !== "Not checked" && !cutShort.has(segment.id),
   }));
   const coverage = coverageOf(scoredSegments);
@@ -713,9 +733,333 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
       outlet,
       subrequests: budget.snapshot(),
       ignoredLines: (ingested.ignoredLines ?? 0) + segmented.ignoredLines,
+      ...(creditLimit ? { creditLimit } : {}),
     },
   };
 } finally {
+    clearTimeout(budgetTimer);
+    deps.signal?.removeEventListener("abort", abortOwned);
+  }
+}
+
+/**
+ * Search and verify only claims the last report left as "Not checked".
+ * Checked claims are copied through. A credit refusal leaves the rest unchecked.
+ */
+export async function checkRemainingClaims(
+  prior: AnalysisResult,
+  deps: AnalyzeDeps,
+  uiLanguageInput?: string,
+): Promise<AnalysisResult> {
+  const config = resolveConfig(deps.env);
+  if (!deps.env.OPENAI_API_KEY?.trim()) {
+    throw new HttpError(503, "OPENAI_API_KEY is not configured on the worker.");
+  }
+  const uiLanguage: UiLanguage = isUiLanguage(uiLanguageInput)
+    ? uiLanguageInput
+    : isUiLanguage(prior.meta?.uiLanguage)
+      ? prior.meta.uiLanguage
+      : "en";
+  if (!config.searchConfigured) {
+    throw new HttpError(
+      503,
+      uiLanguage === "el" ? "Η αναζήτηση δεν είναι ρυθμισμένη." : "Search is not configured on the worker.",
+    );
+  }
+  const articleText = prior.article?.text ?? "";
+  if (articleText.trim().length < LIMITS.minArticleChars) {
+    throw new HttpError(400, "The saved report has no article text to check.");
+  }
+  const pending = prior.segments.filter((segment) => segment.label === "Not checked").slice(0, LIMITS.maxSearches);
+  if (pending.length === 0) return prior;
+
+  const budget = createSubrequestBudget(deps.subrequestLimit);
+  const fetchImpl = trackFetch(resolveFetch(deps.fetchImpl), budget);
+  const tick = () => deps.onTick?.();
+  const requestId = deps.requestId ?? crypto.randomUUID();
+  const warnings = [...(prior.meta?.warnings ?? [])];
+  const providerGate = createProviderGate();
+  const llmKey = deps.env.OPENAI_API_KEY?.trim() ?? "";
+  const searchKey = deps.env.FIRECRAWL_API_KEY?.trim() ?? "";
+  const tavilyKey = deps.env.TAVILY_API_KEY?.trim() ?? "";
+  const tavilyGate = createTavilyGate();
+  const deadline = Date.now() + (deps.budgetMs ?? LIMITS.analysisDeadlineMs);
+  const owned = new AbortController();
+  const abortOwned = () => owned.abort();
+  deps.signal?.addEventListener("abort", abortOwned);
+  const budgetTimer = setTimeout(abortOwned, Math.max(1, deadline - Date.now()));
+  const signal = owned.signal;
+  const cacheOn = cacheCountsAsSubrequest();
+  let llmHold = 2;
+  const chargeCache: CacheCharge = (op) => {
+    if (op === "write" && !budget.canSpend(llmHold + 1)) return false;
+    return budget.trySpend(1);
+  };
+  const stage = (name: StageName, status: "start" | "done" | "progress", done?: number, total?: number) =>
+    deps.onStage?.(name, status, done, total);
+
+  try {
+    const title = prior.article.title;
+    const drafts: DraftSegment[] = pending.map((segment, index) => ({
+      id: segment.id,
+      text: segment.text,
+      start: segment.start,
+      end: segment.end,
+      claimType: "checkable_factual",
+      note: "",
+      importance: claimImportance(segment.text, title, index),
+    }));
+    const language = prior.article.detectedLanguage ?? detectLanguage(articleText);
+    stage("ingest", "done");
+    stage("segment", "done");
+    stage("evidence", "start");
+
+    const evidence = new Map<string, EvidenceItem[]>();
+    const searchFailed = new Set<string>();
+    const creditSkipped = new Set<string>();
+    let creditLimit: "tavily_daily" | "tavily_monthly" | null = null;
+    let searchDegraded = prior.meta?.searchDegraded === true;
+    let providerReason: SearchOutageReason | null = null;
+    let searchAttempts = 0;
+    let searchErrors = 0;
+    let searchProvider: "firecrawl" | "tavily" | null = prior.meta?.searchStatus?.provider ?? null;
+    const tavilySearch = Boolean(tavilyKey);
+    const searchCost = tavilySearch ? 1 : cacheOn ? 2 : 1;
+    const verifyCost = cacheOn ? 2 : 1;
+    const planned = planEvidence(Math.max(0, budget.remaining()), drafts.length, {
+      search: searchCost,
+      verify: verifyCost,
+    });
+    const selected = drafts.slice(0, planned);
+    const verifyGroups = planned === 0 ? 0 : Math.ceil(selected.length / 4);
+    llmHold = 1 + verifyGroups;
+    const queries =
+      selected.length === 0
+        ? new Map<string, string>()
+        : await buildQueries(
+            selected,
+            language,
+            config,
+            llmKey,
+            fetchImpl,
+            warnings,
+            deadline,
+            budget,
+            signal,
+            selected.length * searchCost + verifyGroups * verifyCost + selected.length + 6,
+          );
+    const evidenceDeadline = evidenceStageDeadline(deadline);
+    for (let index = 0; index < selected.length; index += 1) {
+      const segment = selected[index];
+      if (!segment) continue;
+      tick();
+      if (signal.aborted || Date.now() > evidenceDeadline || !budget.canSpend(searchCost)) break;
+      if (providerReason && !(tavilyKey && tavilyGate.block === null)) break;
+      const queryLanguageForClaim = queryLanguage(segment.text, language);
+      const query = stabilizeQuery(
+        queries.get(segment.id) || deterministicQuery(segment.text, queryLanguageForClaim),
+        segment.text,
+        queryLanguageForClaim,
+      );
+      const timeoutMs = Math.max(1_000, Math.min(LIMITS.outboundTimeoutMs, evidenceDeadline - Date.now() - 500));
+      try {
+        searchAttempts += 1;
+        const found = await retrieveHits({
+          query,
+          claim: segment.text,
+          language,
+          firecrawlKey: searchKey,
+          tavilyKey,
+          fetchImpl,
+          timeoutMs,
+          canSpend: () => budget.canSpend(1),
+          signal,
+          charge: chargeCache,
+          tavilyCharge: tavilySearch && budget.canSpend(2) ? chargeCache : undefined,
+          firecrawlGate: providerGate,
+          tavilyGate,
+          deadline: Math.min(deadline, evidenceDeadline),
+          spend: deps.spendTavily,
+        });
+        if (found.provider === "tavily") searchProvider = "tavily";
+        else if (searchProvider !== "tavily") searchProvider = "firecrawl";
+        const hits = dedupeEvidence(found.hits);
+        const independent = independentEvidence(hits, {
+          articleDomain: prior.article.sourceDomain,
+          articleText,
+          articleTitle: title,
+          claimText: segment.text,
+        });
+        const relevant = independent
+          .filter((item) => isRelevantEvidence(segment.text, item))
+          .sort((left, right) => evidenceSourceRank(left.url) - evidenceSourceRank(right.url));
+        evidence.set(segment.id, relevant);
+        stage("evidence", "progress", index + 1, selected.length);
+      } catch (error) {
+        if (isCreditDenied(error)) {
+          searchAttempts = Math.max(0, searchAttempts - 1);
+          creditLimit = error.code;
+          for (let cursor = index; cursor < selected.length; cursor += 1) {
+            const skipped = selected[cursor];
+            if (skipped) creditSkipped.add(skipped.id);
+          }
+          break;
+        }
+        remember(warnings, error, "search");
+        searchDegraded = true;
+        searchErrors += 1;
+        searchFailed.add(segment.id);
+        evidence.set(segment.id, []);
+        const outage = providerOutage(error);
+        if (outage) providerReason = providerReason ?? outage;
+        if (outage || isBudgetExhausted(error) || signal.aborted) break;
+      }
+    }
+    stage("evidence", "done");
+
+    stage("verify", "start");
+    const verified = new Map<string, SegmentResult>();
+    const toJudge = selected.filter((segment) => evidence.has(segment.id) && !searchFailed.has(segment.id) && !creditSkipped.has(segment.id));
+    for (const group of chunk(toJudge, 4)) {
+      tick();
+      if (signal.aborted || Date.now() > deadline || !budget.canSpend(1)) break;
+      try {
+        const timeoutMs = remainingMs(deadline, LIMITS.outboundTimeoutMs);
+        const judged = await withTimeout(
+          judgeGroup({
+            group,
+            evidence,
+            uiLanguage,
+            searchEnabled: true,
+            config,
+            apiKey: llmKey,
+            fetchImpl,
+            deadline,
+            publishedAt: prior.article.publishedAt,
+            articleDomain: prior.article.sourceDomain,
+            articleText,
+            articleTitle: title,
+            attempts: budget.canSpend(6) ? 2 : 1,
+            timeoutMs,
+            signal,
+            charge: chargeCache,
+            suppressModelKnowledge: providerReason !== null,
+          }),
+          timeoutMs + 750,
+          "verification timed out",
+        );
+        for (const [id, result] of judged) verified.set(id, result);
+      } catch (error) {
+        if (isModelAuthError(error)) throw error;
+        remember(warnings, error, "llm");
+        for (const segment of group) searchFailed.add(segment.id);
+      }
+    }
+    stage("verify", "done");
+
+    const replacement = new Map<string, SegmentResult>();
+    for (const segment of selected) {
+      const judged = verified.get(segment.id);
+      if (judged) {
+        replacement.set(segment.id, { ...judged, start: segment.start, end: segment.end, text: segment.text });
+        continue;
+      }
+      if (searchFailed.has(segment.id)) {
+        replacement.set(segment.id, {
+          ...unverifiedSegment(segment, uiLanguage, true, "search_failed"),
+          start: segment.start,
+          end: segment.end,
+          text: segment.text,
+        });
+      }
+    }
+    const segments = prior.segments.map((segment) => replacement.get(segment.id) ?? segment);
+    const evidenceBacked = [...evidence.values()].filter((items) => items.length > 0).length;
+    if (searchProvider === "tavily" && searchErrors === 0 && searchAttempts > 0) providerReason = null;
+    const searchStatus =
+      searchAttempts === 0
+        ? prior.meta.searchStatus
+        : resolveSearchStatus({
+            searchEnabled: true,
+            providerReason,
+            searchAttempts,
+            searchErrors,
+            searchDegraded,
+            evidenceBacked,
+            provider: searchProvider,
+          });
+
+    stage("score", "start");
+    let contradictions = prior.contradictions ?? [];
+    const beforeWarnings = warnings.length;
+    const consistencyMs = Math.min(8_000, deadline - Date.now() - 500);
+    if (!signal.aborted && consistencyMs >= 200 && budget.canSpend(1)) {
+      const found = await findContradictions({
+        segments,
+        uiLanguage,
+        config,
+        apiKey: llmKey,
+        fetchImpl,
+        warnings,
+        deadline,
+        timeoutMs: consistencyMs,
+        signal,
+      });
+      contradictions = warnings.length > beforeWarnings ? prior.contradictions ?? [] : found;
+    }
+    const scored = segments.map((segment) => ({
+      label: segment.label,
+      confidence: segment.confidence,
+      hasValidSource: segment.sources.length > 0,
+      tone: blendTone(segment.text, rhetoricOf(segment.label, inferClaimType(segment.text))),
+      inCoverage: segment.label !== "Not checked",
+      countsAsGap: segment.label === "Not checked",
+      countsTowardScore: segment.label !== "Not checked",
+    }));
+    const coverage = coverageOf(scored);
+    const provisional = isProvisionalScore({
+      searchEnabled: true,
+      searchState: searchStatus.state,
+      claimsCovered: coverage.covered,
+      claimsTotal: coverage.total,
+    });
+    const score = aggregateScore(scored, {
+      contradictionCount: contradictions.length,
+      searchEnabled: true,
+      searchDegraded,
+      uiLanguage,
+      outlet: prior.meta.outlet,
+      degraded: prior.degraded,
+      claimsVerified: coverage.verified,
+      claimsCovered: coverage.covered,
+      claimsTotal: coverage.total,
+      provisional,
+      confidentSatire: outletFromDomain(prior.article.sourceDomain) === "satire",
+    });
+    stage("score", "done");
+    return {
+      ...prior,
+      segments,
+      score,
+      contradictions,
+      claimsVerified: coverage.verified,
+      claimsCovered: coverage.covered,
+      claimsTotal: coverage.total,
+      provisional,
+      meta: {
+        ...prior.meta,
+        searchEnabled: true,
+        searchDegraded,
+        searchStatus,
+        model: config.llmModel,
+        uiLanguage,
+        requestId,
+        warnings,
+        subrequests: budget.snapshot(),
+        ...(creditLimit ? { creditLimit } : { creditLimit: null }),
+      },
+    };
+  } finally {
     clearTimeout(budgetTimer);
     deps.signal?.removeEventListener("abort", abortOwned);
   }
@@ -733,6 +1077,7 @@ async function ingest(
   gate?: ReturnType<typeof createProviderGate>,
   tavilyKey?: string,
   tavilyGate?: ReturnType<typeof createTavilyGate>,
+  spend?: TavilySpend,
 ) {
   const hasText = typeof input.text === "string" && input.text.trim().length > 0;
   const hasUrl = typeof input.url === "string" && input.url.trim().length > 0;
@@ -759,6 +1104,7 @@ async function ingest(
       gate,
       tavilyKey,
       tavilyGate,
+      spend,
     );
     let hostname: string | null = null;
     try {
@@ -1401,6 +1747,7 @@ async function retrieveHits(options: {
   firecrawlGate: ReturnType<typeof createProviderGate>;
   tavilyGate: ReturnType<typeof createTavilyGate>;
   deadline: number;
+  spend?: TavilySpend;
 }): Promise<{ hits: EvidenceItem[]; provider: "firecrawl" | "tavily" }> {
   let firecrawlError: unknown = null;
   if (options.firecrawlKey && !options.firecrawlGate.block) {
@@ -1452,6 +1799,7 @@ async function retrieveHits(options: {
       includeRawContent: true,
       gate: options.tavilyGate,
       charge: options.tavilyCharge,
+      spend: options.spend,
     }),
     options.timeoutMs + 750,
     "search timed out",

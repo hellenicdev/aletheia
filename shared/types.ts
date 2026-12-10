@@ -145,6 +145,11 @@ export interface AnalysisResult {
     subrequests: SubrequestCounts;
     /** Lines removed as page navigation or related headlines. Absent on older payloads. */
     ignoredLines?: number;
+    /**
+     * Set when the Tavily credit gate stopped further searches.
+     * Absent on reports produced before this field existed.
+     */
+    creditLimit?: "tavily_daily" | "tavily_monthly" | null;
   };
 }
 

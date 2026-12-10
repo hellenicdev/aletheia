@@ -714,6 +714,24 @@ input::placeholder {
   margin: 24px 0 8px;
 }
 
+.claims-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.remaining-status {
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+#check-remaining:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
 .claims-heading {
   margin: 0;
   font-size: 13px;

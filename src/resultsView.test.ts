@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Label } from "../shared/labels";
-import { CLAIM_LIMIT, joinNotice, parseFilter, parseSort, presentLabels, sortClaims, visibleClaims } from "./resultsView";
+import { CLAIM_LIMIT, canCheckRemaining, joinNotice, parseFilter, parseSort, presentLabels, sortClaims, visibleClaims } from "./resultsView";
 
 const labels: Label[] = ["True", "False", "Misleading", "Unverifiable", "Opinion", "Rhetorical", "True"];
 
@@ -44,6 +44,12 @@ describe("results view", () => {
     expect(sortClaims(items, "confidence").map((item) => item.confidence)).toEqual([0.9, 0.5, 0.4, 0.2]);
     expect(parseSort("verdict")).toBe("verdict");
     expect(parseSort("nope")).toBe("reading");
+  });
+
+  it("offers a remaining-claims check only for unchecked live reports", () => {
+    expect(canCheckRemaining([{ label: "True" }, { label: "Not checked" }])).toBe(true);
+    expect(canCheckRemaining([{ label: "True" }])).toBe(false);
+    expect(canCheckRemaining([{ label: "Not checked" }], true)).toBe(false);
   });
 
   it("joins notices into one line and drops blanks", () => {

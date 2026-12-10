@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
-import { ANALYSIS_STALL_MS, AnalysisError, analyzeArticle, fetchCachedAnalysis, STALL_MESSAGE } from "./api";
+import { ANALYSIS_STALL_MS, AnalysisError, analyzeArticle, checkRemainingClaims, fetchCachedAnalysis, STALL_MESSAGE } from "./api";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -93,6 +93,50 @@ describe("analyzeArticle stall watchdog", () => {
     const result = await analyzeArticle({ text: "x".repeat(80), uiLanguage: "en" }, () => {});
     expect(result.claimsVerified).toBe(1);
     expect(result.score.verdict).toBe("1 of 1");
+  });
+});
+
+describe("check remaining claims", () => {
+  it("keeps the retry wait from a stream error", async () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode('event: error\ndata: {"message":"later","code":"tavily_daily","retryAfter":4000}\n\n'),
+        );
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } })),
+    );
+    const error = await checkRemainingClaims({ segments: [] } as never, "en").catch((caught) => caught);
+    expect(error).toBeInstanceOf(AnalysisError);
+    expect(error.code).toBe("tavily_daily");
+    expect(error.retryAfterSeconds).toBe(4000);
+  });
+
+  it("posts the saved report and keeps a 429 code", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const href = String(input);
+      expect(href).toContain("/api/analyze/remaining");
+      const body = JSON.parse(String(init?.body)) as { uiLanguage: string; result: { segments: { label: string }[] } };
+      expect(body.uiLanguage).toBe("el");
+      expect(body.result.segments[0]?.label).toBe("Not checked");
+      return new Response(JSON.stringify({ error: "later", code: "tavily_daily", retryAfter: 3600 }), {
+        status: 429,
+        headers: { "Content-Type": "application/json", "Retry-After": "3600" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const error = await checkRemainingClaims(
+      { segments: [{ label: "Not checked" }] } as never,
+      "el",
+    ).catch((caught) => caught);
+    expect(error).toBeInstanceOf(AnalysisError);
+    expect(error.code).toBe("tavily_daily");
+    expect(error.retryAfterSeconds).toBe(3600);
   });
 });
 

@@ -1,4 +1,6 @@
-import type { AnalysisResult, ArticlePreview, StageName } from "../../shared/types";
+import { isRecord } from "../../shared/json";
+import { LABELS, type EvidenceMode, type Label } from "../../shared/labels";
+import type { AnalysisResult, ArticlePreview, SegmentResult, StageName } from "../../shared/types";
 import { cacheApiAnalysisCache, storeAnalysis, type AnalysisCache } from "./analysisCache";
 import { PIPELINE_VERSION } from "./version";
 import { errorFields, logEvent } from "./log";
@@ -8,7 +10,7 @@ import { corsHeaders, jsonResponse } from "./cors";
 import { HttpError } from "./errors";
 import { LIMITS, allowRequest, type RateState } from "./limits";
 import { probeUpstreams } from "./probe";
-import { analyze, type AnalyzeInput } from "./pipeline";
+import { analyze, checkRemainingClaims, type AnalyzeInput } from "./pipeline";
 import {
   bindDurableCaches,
   durableBindingsPresent,
@@ -19,15 +21,19 @@ import {
   TavilyCredits,
 } from "./rateLimiter";
 import {
+  CreditDenied,
   MemoryRateGate,
-  TAVILY_CREDITS_PER_ANALYSIS,
+  TAVILY_CREDITS_PER_CALL,
   TAVILY_DAILY_CREDITS,
   TAVILY_MONTHLY_CREDITS,
   clientLimitKey,
   rateLimitMessage,
+  type CreditBalance,
+  type CreditCharge,
   type RateDecision,
   type RateGate,
 } from "./rateLimit";
+import type { TavilySpend } from "./tavily";
 import { resolveFetch } from "./runtime";
 import { assertPublicHttpUrl } from "./ssrf";
 import { analysisFailedMessage, analysisInterruptedMessage, analysisTimeoutMessage } from "../../shared/messages";
@@ -120,6 +126,11 @@ export async function handleRequest(
     return cachedLookup(url, env, cors, deps);
   }
 
+  if (path === "/api/analyze/remaining") {
+    if (request.method !== "POST") return jsonResponse({ error: "Use POST." }, 405, cors);
+    return handleRemaining(request, env, cors, deps);
+  }
+
   if (path !== "/api/analyze") {
     return jsonResponse({ error: "Not found." }, 404, cors);
   }
@@ -198,18 +209,49 @@ export async function handleRequest(
   }
 
   const gate = resolveGate(env, deps.gate);
-  const credits = env.TAVILY_API_KEY?.trim() ? TAVILY_CREDITS_PER_ANALYSIS : 0;
   const dailyCreditCap = positiveCap(env.TAVILY_DAILY_CREDITS, TAVILY_DAILY_CREDITS);
   const monthlyCreditCap = positiveCap(env.TAVILY_MONTHLY_CREDITS, TAVILY_MONTHLY_CREDITS);
-  let decision;
-  try {
-    decision = await gate.reserve({ ip: key, now: now(), credits, dailyCreditCap, monthlyCreditCap });
-  } catch (error) {
-    logEvent("limiter_reserve_failed", errorFields(error));
-    return jsonResponse({ error: limitStoreMessage(lang), code: "limiter_unavailable" }, 503, cors);
-  }
-  if (!decision.ok) return limitResponse(decision.code, decision.retryAfter, lang, cors);
+  const held = await holdVisitor(gate, key, now, lang, cors, env, dailyCreditCap, monthlyCreditCap);
+  if (held instanceof Response) return held;
+  const spendTavily = bindTavilySpend(gate, now, dailyCreditCap, monthlyCreditCap);
 
+  return streamAnalysis(cors, request, deps, rate, gate, key, now, lang, {
+    produce: ({ signal, deadlineMs, send, ping }) =>
+      analyze(input, {
+        env,
+        fetchImpl: deps.fetchImpl,
+        signal,
+        budgetMs: deadlineMs,
+        segmentTimeoutMs: deps.segmentTimeoutMs,
+        spendTavily,
+        onStage: (stage: StageName, status, done, total) => send("stage", { stage, status, done, total }),
+        onPreview: (article: ArticlePreview) => send("preview", article),
+        onTick: ping,
+      }),
+    onResult: (result) => rememberAnalysis(deps, analysisCache, input, lang, result),
+  });
+}
+interface StreamTools {
+  send: (event: string, data: unknown) => void;
+  signal: AbortSignal;
+  deadlineMs: number;
+  ping: () => void;
+}
+
+function streamAnalysis(
+  cors: Headers,
+  request: Request,
+  deps: HandlerDeps,
+  rate: RateState,
+  gate: RateGate,
+  key: string,
+  now: () => number,
+  lang: "en" | "el",
+  job: {
+    produce: (tools: StreamTools) => Promise<AnalysisResult>;
+    onResult: (result: AnalysisResult) => void;
+  },
+): Response {
   rate.inFlight.count += 1;
   const encoder = new TextEncoder();
   const deadlineMs = deps.deadlineMs ?? LIMITS.analysisDeadlineMs;
@@ -316,16 +358,7 @@ export async function handleRequest(
       });
       if (request.signal.aborted) resolveAbort("aborted");
       else request.signal.addEventListener("abort", () => resolveAbort("aborted"), { once: true });
-      const work: Promise<AnalysisResult> = analyze(input, {
-        env,
-        fetchImpl: deps.fetchImpl,
-        signal: abort.signal,
-        budgetMs: deadlineMs,
-        segmentTimeoutMs: deps.segmentTimeoutMs,
-        onStage: (stage: StageName, status, done, total) => send("stage", { stage, status, done, total }),
-        onPreview: (article: ArticlePreview) => send("preview", article),
-        onTick: ping,
-      });
+      const work = job.produce({ send, signal: abort.signal, deadlineMs, ping });
 
       const task = (async () => {
         const timeoutMessage = analysisTimeoutMessage(lang);
@@ -345,13 +378,23 @@ export async function handleRequest(
             ]);
             if (late) {
               sendTerminal("result", late);
-              rememberAnalysis(deps, analysisCache, input, lang, late);
+              job.onResult(late);
             } else sendTerminal("error", { message: timeoutMessage, code: "timeout" });
           } else {
             sendTerminal("result", winner);
-            rememberAnalysis(deps, analysisCache, input, lang, winner);
+            job.onResult(winner);
           }
         } catch (error) {
+          if (error instanceof CreditDenied) {
+            const retryAfter = creditRetrySeconds(error.code, now());
+            sendTerminal("error", {
+              message: rateLimitMessage(error.code, retryAfter, lang),
+              code: error.code,
+              retryAfter,
+            });
+            await finish();
+            return;
+          }
           const timedOut =
             abort.signal.aborted || (error instanceof Error && /deadline|timed out/i.test(error.message));
           const message = request.signal.aborted
@@ -374,7 +417,7 @@ export async function handleRequest(
           const late = request.signal.aborted ? null : await work.catch(() => null);
           if (late) {
             sendTerminal("result", late);
-            rememberAnalysis(deps, analysisCache, input, lang, late);
+            job.onResult(late);
           } else sendTerminal("error", { ...errorEvent(error, message), ...(code ? { code } : {}) });
         } finally {
           await finish();
@@ -398,6 +441,335 @@ export async function handleRequest(
   headers.set("Cache-Control", "no-cache, no-store");
   headers.set("x-aletheia-cache", "miss");
   return new Response(stream, { status: 200, headers });
+}
+
+const REMAINING_BODY_BYTES = 200_000;
+
+async function handleRemaining(
+  request: Request,
+  env: Env,
+  cors: Headers,
+  deps: HandlerDeps,
+): Promise<Response> {
+  const origin = request.headers.get("Origin");
+  if (!analyzeOriginAllowed(origin)) {
+    return jsonResponse({ error: "Origin not allowed." }, 403, cors);
+  }
+  const declared = Number(request.headers.get("content-length") || "0");
+  if (Number.isFinite(declared) && declared > REMAINING_BODY_BYTES) {
+    return jsonResponse({ error: "Request body is too large." }, 413, cors);
+  }
+  const rate = deps.rate ?? isolateRate;
+  const now = deps.now ?? Date.now;
+  const key = clientKey(request);
+
+  let prior: AnalysisResult;
+  let lang: "en" | "el";
+  try {
+    const raw = await readRequestBody(request, REMAINING_BODY_BYTES);
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) return jsonResponse({ error: "Expected a JSON object." }, 400, cors);
+    lang = parsed.uiLanguage === "el" ? "el" : "en";
+    const report = parsePriorReport(parsed.result);
+    if (!report) return jsonResponse({ error: "Expected a saved report." }, 400, cors);
+    prior = report;
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 413) {
+      return jsonResponse({ error: error.message }, 413, cors);
+    }
+    return jsonResponse({ error: "Expected JSON." }, 400, cors);
+  }
+
+  const unchecked = prior.segments.filter((segment) => segment.label === "Not checked");
+  if (unchecked.length === 0) {
+    return streamResponse(cors, (send) => send("result", prior), "hit");
+  }
+
+  if (env.PIPELINE_CACHE) bindDurableCaches(env.PIPELINE_CACHE);
+  if (!limiterReady(env, deps.gate)) {
+    return jsonResponse({ error: limitStoreMessage(lang), code: "limiter_unavailable" }, 503, cors);
+  }
+  if (!env.OPENAI_API_KEY?.trim()) {
+    return jsonResponse({ error: "OPENAI_API_KEY is not configured on the worker." }, 503, cors);
+  }
+  if (rate.inFlight.count >= LIMITS.maxInFlight) {
+    return limitResponse("ip_concurrent", 30, lang, cors);
+  }
+  const edge = deps.ipLimit ?? env.ANALYZE_IP;
+  if (edge) {
+    let allowed = true;
+    try {
+      allowed = (await edge.limit({ key })).success;
+    } catch (error) {
+      logEvent("edge_limit_failed", errorFields(error));
+    }
+    if (!allowed) return limitResponse("ip_burst", 60, lang, cors);
+  }
+
+  const gate = resolveGate(env, deps.gate);
+  const dailyCreditCap = positiveCap(env.TAVILY_DAILY_CREDITS, TAVILY_DAILY_CREDITS);
+  const monthlyCreditCap = positiveCap(env.TAVILY_MONTHLY_CREDITS, TAVILY_MONTHLY_CREDITS);
+  const held = await holdVisitor(gate, key, now, lang, cors, env, dailyCreditCap, monthlyCreditCap);
+  if (held instanceof Response) return held;
+  const spendTavily = bindTavilySpend(gate, now, dailyCreditCap, monthlyCreditCap);
+
+  return streamAnalysis(cors, request, deps, rate, gate, key, now, lang, {
+    produce: ({ signal, deadlineMs, send, ping }) =>
+      checkRemainingClaims(
+        prior,
+        {
+          env,
+          fetchImpl: deps.fetchImpl,
+          signal,
+          budgetMs: deadlineMs,
+          spendTavily,
+          onStage: (stage, status, done, total) => send("stage", { stage, status, done, total }),
+          onTick: ping,
+        },
+        lang,
+      ),
+    onResult: () => {
+      /* The report was supplied by the client, so it is not written back to the shared cache. */
+    },
+  });
+}
+
+function parsePriorReport(value: unknown): AnalysisResult | null {
+  if (!isRecord(value) || !isRecord(value.article) || !Array.isArray(value.segments)) return null;
+  const text = typeof value.article.text === "string" ? value.article.text : "";
+  if (text.trim().length < LIMITS.minArticleChars || text.length > LIMITS.maxArticleChars) return null;
+  if (value.segments.length === 0 || value.segments.length > LIMITS.maxSegments) return null;
+  const segments: SegmentResult[] = [];
+  for (const item of value.segments) {
+    const segment = parsePriorSegment(item);
+    if (!segment) return null;
+    segments.push(segment);
+  }
+  const meta = isRecord(value.meta) ? value.meta : {};
+  const searchStatus = isRecord(meta.searchStatus) ? meta.searchStatus : {};
+  const state = searchStatus.state === "partial" || searchStatus.state === "unavailable" ? searchStatus.state : "ok";
+  const provider = searchStatus.provider === "tavily" || searchStatus.provider === "firecrawl" ? searchStatus.provider : null;
+  const detected = value.article.detectedLanguage;
+  return {
+    article: {
+      title: typeof value.article.title === "string" ? value.article.title : null,
+      text,
+      sourceDomain: typeof value.article.sourceDomain === "string" ? value.article.sourceDomain : null,
+      sourceUrl: typeof value.article.sourceUrl === "string" ? value.article.sourceUrl : null,
+      publishedAt: typeof value.article.publishedAt === "string" ? value.article.publishedAt : null,
+      detectedLanguage: detected === "el" || detected === "other" ? detected : "en",
+    },
+    segments,
+    score: isRecord(value.score) ? (value.score as unknown as AnalysisResult["score"]) : emptyScore(segments),
+    contradictions: Array.isArray(value.contradictions) ? (value.contradictions as AnalysisResult["contradictions"]) : [],
+    truncated: value.truncated === true,
+    degraded: value.degraded === true,
+    claimsVerified: numberOr(value.claimsVerified, 0),
+    claimsCovered: numberOr(value.claimsCovered, 0),
+    claimsTotal: numberOr(value.claimsTotal, segments.length),
+    provisional: value.provisional === true,
+    meta: {
+      searchEnabled: meta.searchEnabled !== false,
+      searchDegraded: meta.searchDegraded === true,
+      searchStatus: {
+        state,
+        reason: typeof searchStatus.reason === "string" ? (searchStatus.reason as AnalysisResult["meta"]["searchStatus"]["reason"]) : null,
+        provider,
+      },
+      model: typeof meta.model === "string" ? meta.model : "unknown",
+      uiLanguage: meta.uiLanguage === "el" ? "el" : "en",
+      requestId: typeof meta.requestId === "string" ? meta.requestId : "prior",
+      extraction: extractionOf(meta.extraction),
+      warnings: Array.isArray(meta.warnings) ? meta.warnings.filter((item) => typeof item === "string") : [],
+      outlet: outletOf(meta.outlet),
+      subrequests: {
+        ingest: 0,
+        segment: 0,
+        evidence: 0,
+        verify: 0,
+        score: 0,
+        total: 0,
+      },
+      ignoredLines: numberOr(meta.ignoredLines, 0),
+      creditLimit: meta.creditLimit === "tavily_daily" || meta.creditLimit === "tavily_monthly" ? meta.creditLimit : null,
+    },
+  };
+}
+
+function parsePriorSegment(value: unknown): SegmentResult | null {
+  if (!isRecord(value)) return null;
+  const label = value.label;
+  if (typeof label !== "string" || !LABELS.includes(label as Label)) return null;
+  if (typeof value.id !== "string" || typeof value.text !== "string") return null;
+  if (!Number.isFinite(value.start) || !Number.isFinite(value.end)) return null;
+  const sources = Array.isArray(value.sources)
+    ? value.sources.flatMap((source) => {
+        if (!isRecord(source) || typeof source.url !== "string") return [];
+        return [{
+          url: source.url,
+          title: typeof source.title === "string" ? source.title : source.url,
+          snippet: typeof source.snippet === "string" ? source.snippet : "",
+        }];
+      })
+    : [];
+  return {
+    id: value.id,
+    text: value.text,
+    start: Number(value.start),
+    end: Number(value.end),
+    label: label as Label,
+    confidence: typeof value.confidence === "number" && Number.isFinite(value.confidence) ? value.confidence : 0,
+    explanation: typeof value.explanation === "string" ? value.explanation.slice(0, 2_000) : "",
+    sources,
+    evidenceMode: evidenceModeOf(value.evidenceMode),
+    unverifiableReason: null,
+  };
+}
+
+function evidenceModeOf(value: unknown): EvidenceMode {
+  if (value === "web-search" || value === "model-knowledge-only" || value === "not-applicable") return value;
+  return "not-applicable";
+}
+
+function extractionOf(value: unknown): AnalysisResult["meta"]["extraction"] {
+  if (value === "pasted" || value === "firecrawl" || value === "local" || value === "direct" || value === "tavily") {
+    return value;
+  }
+  return "pasted";
+}
+
+function outletOf(value: unknown): AnalysisResult["meta"]["outlet"] {
+  if (value === "satire" || value === "low-credibility" || value === "opinion" || value === "unknown" || value === "news") {
+    return value;
+  }
+  return "news";
+}
+
+function numberOr(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function emptyScore(segments: SegmentResult[]): AnalysisResult["score"] {
+  const counts = {
+    True: 0,
+    False: 0,
+    Misleading: 0,
+    Unverifiable: 0,
+    "Not checked": 0,
+    Opinion: 0,
+    Personal: 0,
+    Rhetorical: 0,
+  };
+  for (const segment of segments) counts[segment.label] += 1;
+  return {
+    factualAccuracy: null,
+    factualBasis: "uncertain",
+    sourcing: null,
+    toneNeutrality: null,
+    logicalConsistency: 100,
+    overall: 0,
+    verdict: "",
+    counts,
+  };
+}
+
+/** Per-visitor slot, then a credit check only when Tavily is the only search provider. */
+async function holdVisitor(
+  gate: RateGate,
+  key: string,
+  now: () => number,
+  lang: "en" | "el",
+  cors: Headers,
+  env: Env,
+  dailyCreditCap: number,
+  monthlyCreditCap: number,
+): Promise<Response | { reservedAt: number }> {
+  const reservedAt = now();
+  let decision: RateDecision;
+  try {
+    decision = await gate.reserve({ ip: key, now: reservedAt, credits: 0, dailyCreditCap, monthlyCreditCap });
+  } catch (error) {
+    logEvent("limiter_reserve_failed", errorFields(error));
+    return jsonResponse({ error: limitStoreMessage(lang), code: "limiter_unavailable" }, 503, cors);
+  }
+  if (!decision.ok) return limitResponse(decision.code, decision.retryAfter, lang, cors);
+  if (!tavilyOnly(env)) return { reservedAt };
+  let room: CreditBalance;
+  try {
+    room = await creditRoom(gate, reservedAt, dailyCreditCap, monthlyCreditCap);
+  } catch (error) {
+    logEvent("limiter_reserve_failed", errorFields(error));
+    await revertReservation(gate, key, reservedAt);
+    return jsonResponse({ error: limitStoreMessage(lang), code: "limiter_unavailable" }, 503, cors);
+  }
+  if (room.remaining < TAVILY_CREDITS_PER_CALL) {
+    await revertReservation(gate, key, reservedAt);
+    const code = room.code === "ok" ? "tavily_daily" : room.code;
+    return limitResponse(code, room.retryAfter, lang, cors);
+  }
+  return { reservedAt };
+}
+
+function tavilyOnly(env: Env): boolean {
+  return Boolean(env.TAVILY_API_KEY?.trim()) && !env.FIRECRAWL_API_KEY?.trim();
+}
+
+async function creditRoom(
+  gate: RateGate,
+  now: number,
+  dailyCreditCap: number,
+  monthlyCreditCap: number,
+): Promise<CreditBalance> {
+  const input: CreditCharge = { now, credits: 0, dailyCreditCap, monthlyCreditCap };
+  if (gate.balance) return gate.balance(input);
+  return { remaining: dailyCreditCap, code: "ok", retryAfter: 0 };
+}
+
+function bindTavilySpend(
+  gate: RateGate,
+  now: () => number,
+  dailyCreditCap: number,
+  monthlyCreditCap: number,
+): TavilySpend {
+  return async () => {
+    if (!gate.charge) return { async release() {} };
+    const stamp = now();
+    const decision = await gate.charge({
+      now: stamp,
+      credits: TAVILY_CREDITS_PER_CALL,
+      dailyCreditCap,
+      monthlyCreditCap,
+    });
+    if (!decision.ok) {
+      throw new CreditDenied(decision.code === "tavily_monthly" ? "tavily_monthly" : "tavily_daily");
+    }
+    let released = false;
+    return {
+      async release() {
+        if (released) return;
+        released = true;
+        await gate.refund?.({ now: stamp, credits: TAVILY_CREDITS_PER_CALL });
+      },
+    };
+  };
+}
+
+async function revertReservation(gate: RateGate, key: string, reservedAt: number): Promise<void> {
+  try {
+    if (gate.revert) await gate.revert(key, reservedAt);
+    else await gate.release(key, reservedAt);
+  } catch (error) {
+    logEvent("limiter_release_failed", errorFields(error));
+  }
+}
+
+function creditRetrySeconds(code: "tavily_daily" | "tavily_monthly", now: number): number {
+  const date = new Date(now);
+  const next =
+    code === "tavily_monthly"
+      ? Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1)
+      : Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1);
+  return Math.max(1, Math.ceil((next - now) / 1000));
 }
 
 /** Enforce the byte cap while streaming, before decoding or parsing untrusted JSON. */

@@ -5,6 +5,7 @@ import { handleRequest } from "../src/index";
 import { LIMITS } from "../src/limits";
 import { bindPipelineCache, cacheStorageKey } from "../src/persistentCache";
 import { clearProbeCache } from "../src/probe";
+import { clearTavilyCache } from "../src/tavily";
 import { DurableRateGate, IpRateLimiter, PipelineCache, TavilyCredits } from "../src/rateLimiter";
 import { PIPELINE_VERSION } from "../src/version";
 import {
@@ -15,6 +16,7 @@ import {
   IP_DAILY_LIMIT,
   MemoryRateGate,
   TAVILY_CREDITS_PER_ANALYSIS,
+  TAVILY_CREDITS_PER_CALL,
   TAVILY_DAILY_CREDITS,
   TAVILY_MONTHLY_CREDITS,
   clientLimitKey,
@@ -176,6 +178,52 @@ describe("analysis rate gate", () => {
     expect((await monthBlocked.json()).code).toBe("tavily_monthly");
   });
 
+  it("charges one credit at a time and refunds a call that never reached Tavily", async () => {
+    const gate = new MemoryRateGate();
+    const now = Date.UTC(2026, 9, 18, 12, 0, 0);
+    expect(gate.reserve({ ip: "203.0.113.8", now, credits: 0, dailyCreditCap: TAVILY_DAILY_CREDITS }).ok).toBe(true);
+    expect(gate.book.creditsUsed).toBe(0);
+    expect(gate.charge({ now, credits: TAVILY_CREDITS_PER_CALL, dailyCreditCap: TAVILY_DAILY_CREDITS }).ok).toBe(true);
+    expect(gate.book.creditsUsed).toBe(1);
+    expect(gate.balance({ now, credits: 0, dailyCreditCap: TAVILY_DAILY_CREDITS }).remaining).toBe(TAVILY_DAILY_CREDITS - 1);
+    gate.refund({ now, credits: TAVILY_CREDITS_PER_CALL });
+    expect(gate.book.creditsUsed).toBe(0);
+    expect(gate.book.ips["203.0.113.8"]?.recent).toHaveLength(1);
+    gate.book.creditsUsed = 5;
+    gate.book.creditsMonthUsed = 5;
+    gate.book.creditsDate = "2026-10-17";
+    const nextDay = Date.UTC(2026, 9, 18, 1, 0, 0);
+    expect(gate.balance({ now: nextDay, credits: 0, dailyCreditCap: TAVILY_DAILY_CREDITS }).remaining).toBe(
+      TAVILY_DAILY_CREDITS,
+    );
+    gate.book.creditsDate = utcDate(now);
+    gate.book.creditsMonth = utcMonth(now);
+    gate.book.creditsUsed = TAVILY_DAILY_CREDITS;
+    gate.book.creditsMonthUsed = TAVILY_DAILY_CREDITS;
+    expect(gate.charge({ now, credits: TAVILY_CREDITS_PER_CALL, dailyCreditCap: TAVILY_DAILY_CREDITS }).code).toBe(
+      "tavily_daily",
+    );
+    expect(gate.book.creditsUsed).toBe(TAVILY_DAILY_CREDITS);
+  });
+
+  it("refunds through the durable credit ledger and reads the balance", async () => {
+    const credits = new TavilyCredits({ storage: sqliteStore() });
+    const now = Date.UTC(2026, 9, 18, 12, 0, 0);
+    const charged = await credits.fetch(creditRequest({ now, credits: TAVILY_CREDITS_PER_CALL }));
+    expect((await charged.json()).ok).toBe(true);
+    const balance = await credits.fetch(balanceRequest(now));
+    expect((await balance.json()).remaining).toBe(TAVILY_DAILY_CREDITS - 1);
+    const refunded = await credits.fetch(
+      new Request("https://credits.internal/refund", {
+        method: "POST",
+        body: JSON.stringify({ now, credits: TAVILY_CREDITS_PER_CALL }),
+      }),
+    );
+    expect(refunded.ok).toBe(true);
+    const restored = await credits.fetch(balanceRequest(now));
+    expect((await restored.json()).remaining).toBe(TAVILY_DAILY_CREDITS);
+  });
+
   it("returns the IP slot when the credit cap refuses the analysis", async () => {
     const namespaces = durableNamespaces();
     const gate = new DurableRateGate(namespaces.IP_LIMITER, namespaces.TAVILY_CREDITS);
@@ -306,6 +354,8 @@ describe("analyze guards", () => {
     const body = (await response.json()) as { error: string; code: string };
     expect(body.code).toBe("tavily_daily");
     expect(body.error).toContain("αύριο");
+    expect(gate.book.creditsUsed).toBe(TAVILY_DAILY_CREDITS);
+    expect(gate.book.ips["203.0.113.8"]?.recent ?? []).toHaveLength(0);
   });
 
   it("returns 429 ip_burst for a fourth request inside 10 minutes", async () => {
@@ -722,6 +772,329 @@ describe("analyze guards", () => {
   });
 });
 
+describe("per-search Tavily credits", () => {
+  const vote = "The council voted 7 to 2 on Monday in the AL07 harbour audit.";
+  const fee = "The marina fee doubled overnight in the AL07 harbour audit.";
+  const article = `${vote} ${fee}`;
+
+  it("charges one credit per fresh Tavily search and none for a cached repeat", async () => {
+    clearTavilyCache();
+    const gate = new MemoryRateGate();
+    const now = Date.UTC(2026, 9, 18, 15, 0, 0);
+    const calls: string[] = [];
+    const first = await handleRequest(post({ text: article, uiLanguage: "en" }), env, {
+      gate,
+      now: () => now,
+      fetchImpl: checkingFetch(calls),
+    });
+    expect(first.status).toBe(200);
+    const result = sseResult(await first.text());
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.length).toBeLessThan(TAVILY_CREDITS_PER_ANALYSIS);
+    expect(gate.book.creditsUsed).toBe(calls.length);
+    expect(result.segments.some((segment) => segment.label !== "Not checked")).toBe(true);
+
+    const again = await handleRequest(post({ text: article, uiLanguage: "en" }), env, {
+      gate,
+      now: () => now + 60_000,
+      fetchImpl: checkingFetch(calls),
+    });
+    expect(again.status).toBe(200);
+    await again.text();
+    expect(gate.book.creditsUsed).toBe(calls.length);
+  });
+
+  it("refunds a Tavily call that never gets an HTTP response", async () => {
+    clearTavilyCache();
+    const gate = new MemoryRateGate();
+    const now = Date.UTC(2026, 9, 18, 16, 0, 0);
+    const response = await handleRequest(post({ text: vote, uiLanguage: "en" }), env, {
+      gate,
+      now: () => now,
+      fetchImpl: checkingFetch([], { fail: true }),
+    });
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(gate.book.creditsUsed).toBe(0);
+  });
+
+  it("stops further searches when one credit is left and names the daily budget", async () => {
+    clearTavilyCache();
+    const gate = new MemoryRateGate();
+    const now = Date.UTC(2026, 9, 18, 17, 0, 0);
+    gate.book.creditsDate = utcDate(now);
+    gate.book.creditsMonth = utcMonth(now);
+    gate.book.creditsUsed = TAVILY_DAILY_CREDITS - 1;
+    gate.book.creditsMonthUsed = TAVILY_DAILY_CREDITS - 1;
+    const calls: string[] = [];
+    const edged = "The council voted 7 to 2 on Monday in the AL07 credit-edge audit. The marina fee doubled overnight in the AL07 credit-edge audit.";
+    const response = await handleRequest(post({ text: edged, uiLanguage: "en" }), env, {
+      gate,
+      now: () => now,
+      fetchImpl: checkingFetch(calls),
+    });
+    expect(response.status).toBe(200);
+    const result = sseResult(await response.text());
+    expect(calls).toHaveLength(1);
+    expect(gate.book.creditsUsed).toBe(TAVILY_DAILY_CREDITS);
+    expect(result.meta.creditLimit).toBe("tavily_daily");
+    expect(result.segments.some((segment) => segment.label === "Not checked")).toBe(true);
+    expect(result.segments.some((segment) => segment.label !== "Not checked")).toBe(true);
+  });
+
+  it("does not spend Tavily credits when Firecrawl can run and the Tavily day is already spent", async () => {
+    const gate = new MemoryRateGate();
+    const now = Date.UTC(2026, 9, 18, 18, 0, 0);
+    gate.book.creditsDate = utcDate(now);
+    gate.book.creditsMonth = utcMonth(now);
+    gate.book.creditsUsed = TAVILY_DAILY_CREDITS;
+    gate.book.creditsMonthUsed = TAVILY_DAILY_CREDITS;
+    const response = await handleRequest(
+      post({ text: vote }),
+      { ...env, FIRECRAWL_API_KEY: "firecrawl-test-key" },
+      { gate, now: () => now, fetchImpl: async () => { throw new Error("stop"); } },
+    );
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(gate.book.creditsUsed).toBe(TAVILY_DAILY_CREDITS);
+  });
+});
+
+describe("check remaining claims", () => {
+  const vote = "The council voted 7 to 2 on Monday in the AL07 remaining audit.";
+  const fee = "The marina fee doubled overnight in the AL07 remaining audit.";
+
+  it("checks only the unchecked claim and leaves the rest of the report in place", async () => {
+    clearTavilyCache();
+    const gate = new MemoryRateGate();
+    const now = Date.UTC(2026, 9, 18, 19, 0, 0);
+    const calls: string[] = [];
+    const prior = savedReport(vote, fee);
+    const response = await handleRequest(remainingRequest(prior, "en"), env, {
+      gate,
+      now: () => now,
+      fetchImpl: checkingFetch(calls),
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-aletheia-cache")).toBe("miss");
+    const result = sseResult(await response.text());
+    expect(calls.length).toBe(1);
+    expect(gate.book.creditsUsed).toBe(1);
+    expect(result.segments.find((segment) => segment.id === "kept")?.label).toBe("True");
+    expect(result.segments.find((segment) => segment.id === "kept")?.explanation).toBe("Already checked.");
+    expect(result.segments.find((segment) => segment.id === "open")?.label).not.toBe("Not checked");
+  });
+
+  it("returns the report without a visitor slot when nothing is left to check", async () => {
+    const gate = new MemoryRateGate();
+    const now = Date.UTC(2026, 9, 18, 19, 30, 0);
+    const prior = savedReport(vote, fee);
+    prior.segments = prior.segments.map((segment) => ({ ...segment, label: "True" as const }));
+    let fetches = 0;
+    const response = await handleRequest(remainingRequest(prior, "el"), env, {
+      gate,
+      now: () => now,
+      fetchImpl: async () => {
+        fetches += 1;
+        throw new Error("stop");
+      },
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-aletheia-cache")).toBe("hit");
+    expect(fetches).toBe(0);
+    expect(gate.book.ips["203.0.113.8"]).toBeUndefined();
+    expect(sseResult(await response.text()).segments.every((segment) => segment.label === "True")).toBe(true);
+  });
+
+  it("says the daily budget is exhausted and does not take a visitor slot", async () => {
+    const gate = new MemoryRateGate();
+    const now = Date.UTC(2026, 9, 18, 20, 0, 0);
+    gate.book.creditsDate = utcDate(now);
+    gate.book.creditsMonth = utcMonth(now);
+    gate.book.creditsUsed = TAVILY_DAILY_CREDITS;
+    gate.book.creditsMonthUsed = TAVILY_DAILY_CREDITS;
+    const response = await handleRequest(remainingRequest(savedReport(vote, fee), "el"), env, {
+      gate,
+      now: () => now,
+    });
+    expect(response.status).toBe(429);
+    const body = (await response.json()) as { code: string; error: string };
+    expect(body.code).toBe("tavily_daily");
+    expect(body.error).toContain("αύριο");
+    expect(gate.book.creditsUsed).toBe(TAVILY_DAILY_CREDITS);
+    expect(gate.book.ips["203.0.113.8"]?.recent ?? []).toHaveLength(0);
+  });
+
+  it("rejects a report that is not a saved analysis before touching the gate", async () => {
+    const gate = new MemoryRateGate();
+    const response = await handleRequest(remainingRequest({ segments: [] }, "en"), env, {
+      gate,
+      now: () => Date.UTC(2026, 9, 18, 21, 0, 0),
+    });
+    expect(response.status).toBe(400);
+    expect(gate.book.creditsUsed).toBe(0);
+    expect(gate.book.ips["203.0.113.8"]).toBeUndefined();
+  });
+});
+
+function remainingRequest(result: unknown, uiLanguage: "en" | "el"): Request {
+  return new Request("https://worker.test/api/analyze/remaining", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Origin: "http://127.0.0.1:5173",
+      "CF-Connecting-IP": "203.0.113.8",
+    },
+    body: JSON.stringify({ uiLanguage, result }),
+  });
+}
+
+function savedReport(checked: string, unchecked: string): AnalysisResult {
+  const text = `${checked} ${unchecked}`;
+  const segment = (id: string, claim: string, label: "True" | "Not checked", explanation: string) => ({
+    id,
+    text: claim,
+    start: text.indexOf(claim),
+    end: text.indexOf(claim) + claim.length,
+    label,
+    confidence: label === "True" ? 0.9 : 0,
+    explanation,
+    sources: [] as { url: string; title: string; snippet: string }[],
+    evidenceMode: "not-applicable" as const,
+    unverifiableReason: null,
+  });
+  return {
+    article: {
+      title: "Harbour",
+      text,
+      sourceDomain: "example.com",
+      sourceUrl: null,
+      publishedAt: null,
+      detectedLanguage: "en",
+    },
+    segments: [
+      segment("kept", checked, "True", "Already checked."),
+      segment("open", unchecked, "Not checked", "Not checked in this analysis to save search credits."),
+    ],
+    score: {
+      factualAccuracy: 50,
+      factualBasis: "uncertain",
+      sourcing: null,
+      toneNeutrality: 80,
+      logicalConsistency: 100,
+      overall: 50,
+      verdict: "old",
+      counts: {
+        True: 1,
+        False: 0,
+        Misleading: 0,
+        Unverifiable: 0,
+        "Not checked": 1,
+        Opinion: 0,
+        Personal: 0,
+        Rhetorical: 0,
+      },
+    },
+    contradictions: [],
+    truncated: false,
+    degraded: false,
+    claimsVerified: 1,
+    claimsCovered: 1,
+    claimsTotal: 1,
+    provisional: true,
+    meta: {
+      searchEnabled: true,
+      searchDegraded: false,
+      searchStatus: { state: "ok", reason: null, provider: "tavily" },
+      model: "test",
+      uiLanguage: "en",
+      requestId: "prior",
+      extraction: "pasted",
+      warnings: [],
+      outlet: "news",
+      subrequests: { ingest: 0, segment: 0, evidence: 0, verify: 0, score: 0, total: 0 },
+    },
+  };
+}
+
+function sseResult(body: string): AnalysisResult {
+  const event = body
+    .split("\n\n")
+    .map((block) => block.trim())
+    .find((block) => block.startsWith("event: result"));
+  if (!event) throw new Error(body.slice(0, 500));
+  const data = event.match(/^data: (.+)$/m)?.[1] ?? "{}";
+  return JSON.parse(data) as AnalysisResult;
+}
+
+function checkingFetch(calls: string[], options?: { fail?: boolean }): typeof fetch {
+  return async (input, init) => {
+    const url = String(input);
+    if (url.includes("api.tavily.com")) {
+      if (options?.fail) throw new Error("network down");
+      const body = JSON.parse(String(init?.body)) as { query?: string };
+      calls.push(body.query ?? "");
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              title: "Harbour audit",
+              url: "https://www.reuters.com/harbour-al07",
+              content: "The council voted 7 to 2 on Monday in the AL07 harbour audit. The marina fee doubled overnight.",
+              raw_content:
+                "The council voted 7 to 2 on Monday in the AL07 harbour audit. The marina fee doubled overnight in the AL07 harbour audit.",
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    const body = JSON.parse(String(init?.body)) as { messages?: { content: string }[] };
+    const system = body.messages?.[0]?.content ?? "";
+    const user = body.messages?.[1]?.content ?? "";
+    if (system.startsWith("TASK:segment")) {
+      const start = user.indexOf("[");
+      const sentences = JSON.parse(user.slice(start)) as { id: string }[];
+      return chat({
+        detectedLanguage: "en",
+        genre: "news",
+        segments: sentences.map((sentence) => ({
+          id: sentence.id,
+          claimType: "checkable_factual",
+          note: "A recorded claim.",
+        })),
+      });
+    }
+    if (system.startsWith("TASK:queries")) {
+      const payload = JSON.parse(user) as { claims: { id: string; text: string }[] };
+      return chat({
+        queries: payload.claims.map((claim) => ({ id: claim.id, query: claim.text.slice(0, 80) })),
+      });
+    }
+    if (system.startsWith("TASK:verify")) {
+      const payload = JSON.parse(user) as { claims: { id: string }[] };
+      return chat({
+        results: payload.claims.map((claim) => ({
+          id: claim.id,
+          label: "True",
+          confidence: 0.9,
+          explanation: "Reuters recorded the same AL07 harbour figures.",
+          sourceUrls: ["https://www.reuters.com/harbour-al07"],
+        })),
+      });
+    }
+    if (system.startsWith("TASK:consistency")) return chat({ contradictions: [] });
+    throw new Error(url);
+  };
+}
+
+function chat(content: unknown): Response {
+  return new Response(
+    JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }] }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+}
+
 function sqliteStore(initial?: Map<string, unknown>) {
   const map = initial ?? new Map<string, unknown>();
   const kv = {
@@ -754,6 +1127,18 @@ function sqliteStore(initial?: Map<string, unknown>) {
       return run(this);
     },
   };
+}
+
+function balanceRequest(now: number): Request {
+  return new Request("https://credits.internal/balance", {
+    method: "POST",
+    body: JSON.stringify({
+      now,
+      credits: 0,
+      dailyCreditCap: TAVILY_DAILY_CREDITS,
+      monthlyCreditCap: TAVILY_MONTHLY_CREDITS,
+    }),
+  });
 }
 
 function creditRequest(body: { now: number; credits: number; dailyCreditCap?: number }): Request {

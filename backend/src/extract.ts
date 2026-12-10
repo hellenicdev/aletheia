@@ -9,7 +9,8 @@ import { LIMITS } from "./limits";
 import { HttpError } from "./errors";
 import { logEvent } from "./log";
 import { assertPublicHttpUrl } from "./ssrf";
-import { extractTavily, type TavilyGate } from "./tavily";
+import { isCreditDenied } from "./rateLimit";
+import { extractTavily, type TavilyGate, type TavilySpend } from "./tavily";
 
 const PAGE_TIMEOUT_MS = 14_000;
 const BROWSER_UA =
@@ -167,6 +168,7 @@ export async function fetchArticle(
   gate?: ProviderGate,
   tavilyKey?: string,
   tavilyGate?: TavilyGate,
+  spend?: TavilySpend,
 ): Promise<ExtractedArticle> {
   assertPublicHttpUrl(rawUrl);
   const key = apiKey?.trim();
@@ -239,6 +241,7 @@ export async function fetchArticle(
         signal,
         timeoutMs: 20_000,
         gate: tavilyGate,
+        spend,
       });
       const fromHtml = /<(?:article|p|div|main)\b/i.test(extracted.raw)
         ? htmlBody(
@@ -263,7 +266,7 @@ export async function fetchArticle(
       }
       logEvent("extract_failed", { provider: "tavily", reason: "empty" });
     } catch (error) {
-      if (isDeadline(error) || isBudgetExhausted(error)) throw error;
+      if (isDeadline(error) || isBudgetExhausted(error) || isCreditDenied(error)) throw error;
       logEvent("extract_failed", { provider: "tavily", reason: "rejected" });
     }
   }

@@ -4,11 +4,14 @@ import {
   applyReserve,
   applyRevert,
   chargeCredits,
+  creditHeadroom,
   emptyBook,
   emptyGlobal,
+  refundCredits,
   releaseGlobal,
   reserveGlobal,
   revertGlobal,
+  type CreditCharge,
   type GlobalLedger,
   type RateBook,
   type RateDecision,
@@ -130,6 +133,25 @@ export class TavilyCredits {
     if (request.method === "GET") {
       await this.ctx.storage.get("book");
       return Response.json({ ok: true });
+    }
+    if (url.pathname.endsWith("/balance")) {
+      const body = (await request.json()) as CreditCharge;
+      const decision = runSync(this.ctx.storage, (io) => {
+        const stored = io.get<RateBook>("book") ?? emptyBook(body.now);
+        return creditHeadroom(stored, body);
+      });
+      if (!decision) throw new Error("The Tavily credit ledger is missing SQLite storage.");
+      return Response.json(decision);
+    }
+    if (url.pathname.endsWith("/refund")) {
+      const body = (await request.json()) as { now?: number; credits?: number };
+      const decision = runSync(this.ctx.storage, (io) => {
+        const stored = io.get<RateBook>("book") ?? emptyBook(body.now);
+        io.put("book", refundCredits(stored, { now: body.now ?? Date.now(), credits: body.credits ?? 0 }));
+        return { ok: true, code: "ok" as const, retryAfter: 0 };
+      });
+      if (!decision) throw new Error("The Tavily credit ledger is missing SQLite storage.");
+      return Response.json(decision);
     }
     if (url.pathname.includes("/global/")) {
       const body = (await request.json()) as { now?: number; reservedAt?: number };
@@ -311,7 +333,7 @@ export class DurableRateGate implements RateGate {
       if (!globalResponse.ok) throw new Error("The global limiter is unavailable.");
       const globalDecision = (await globalResponse.json()) as RateDecision;
       if (!globalDecision.ok) {
-        await this.revert(input.ip, input.now);
+        await this.revertIp(input.ip, input.now);
         return globalDecision;
       }
       globalHeld = true;
@@ -323,7 +345,7 @@ export class DurableRateGate implements RateGate {
         if (!creditResponse.ok) throw new Error("The Tavily credit ledger is unavailable.");
         const creditDecision = (await creditResponse.json()) as RateDecision;
         if (!creditDecision.ok) {
-          await this.revert(input.ip, input.now);
+          await this.revertIp(input.ip, input.now);
           await this.revertGlobal(input.now);
           return creditDecision;
         }
@@ -331,7 +353,7 @@ export class DurableRateGate implements RateGate {
       this.reservedAt = input.now;
       return { ok: true, code: "ok", retryAfter: 0 };
     } catch (error) {
-      await this.revert(input.ip, input.now).catch(() => undefined);
+      await this.revertIp(input.ip, input.now).catch(() => undefined);
       if (globalHeld) await this.revertGlobal(input.now).catch(() => undefined);
       throw error;
     }
@@ -352,7 +374,41 @@ export class DurableRateGate implements RateGate {
     if (!ipResponse.ok || !globalResponse.ok) throw new Error("The limiter could not be released.");
   }
 
-  private async revert(ip: string, now: number): Promise<void> {
+  /** Undo the per-visitor and global slot. Credits charged per call are left as they are. */
+  async revert(ip: string, now: number): Promise<void> {
+    const reservedAt = this.reservedAt ?? now;
+    await this.revertIp(ip, now);
+    await this.revertGlobal(reservedAt);
+    this.reservedAt = null;
+  }
+
+  async charge(input: CreditCharge): Promise<RateDecision> {
+    const response = await this.creditStub().fetch("https://credits.internal/reserve", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    if (!response.ok) throw new Error("The Tavily credit ledger is unavailable.");
+    return (await response.json()) as RateDecision;
+  }
+
+  async refund(input: { now: number; credits: number }): Promise<void> {
+    const response = await this.creditStub().fetch("https://credits.internal/refund", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    if (!response.ok) throw new Error("The Tavily credit ledger could not refund.");
+  }
+
+  async balance(input: CreditCharge) {
+    const response = await this.creditStub().fetch("https://credits.internal/balance", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    if (!response.ok) throw new Error("The Tavily credit ledger is unavailable.");
+    return (await response.json()) as ReturnType<typeof creditHeadroom>;
+  }
+
+  private async revertIp(ip: string, now: number): Promise<void> {
     const response = await this.ipStub(ip).fetch("https://limiter.internal/revert", {
       method: "POST",
       body: JSON.stringify({ now }),
