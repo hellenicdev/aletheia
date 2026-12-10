@@ -13,14 +13,14 @@ import { LABELS, type UiLanguage } from "../shared/labels";
 import { partialClaimsNotice } from "../shared/messages";
 import type { AnalysisResult, SearchOutageReason, SegmentResult, StageName } from "../shared/types";
 import { CONSENT_STORAGE_KEY, grantAnalytics, injectGtag, readConsent, scheduleGtag, trackAnalyzeStarted, trackPageView, trackShare } from "./analytics";
-import { AnalysisError, analyzeArticle, fetchCachedAnalysis, fetchHealth } from "./api";
+import { AnalysisError, analyzeArticle, checkRemainingClaims, fetchCachedAnalysis, fetchHealth } from "./api";
 import { presentStreamError } from "./errorCopy";
 import { presentLimit } from "./limitCopy";
 import { detectedName, labelHelp, labelName, t, type MessageKey } from "./i18n";
 import { scheduleKofi } from "./kofi";
 import { presetArticleUrl } from "./presetUrl";
 import { appBaseFromPath, documentMeta, languageUrl, pageLangFromSearch, siteBase } from "./seo";
-import { CLAIM_LIMIT, joinNotice, parseFilter, parseSort, presentLabels, sortClaims, visibleClaims, type ClaimFilter, type ClaimSort } from "./resultsView";
+import { CLAIM_LIMIT, canCheckRemaining, joinNotice, parseFilter, parseSort, presentLabels, sortClaims, visibleClaims, type ClaimFilter, type ClaimSort } from "./resultsView";
 import { buildFixture, fixtureFromSearch, type FixtureId } from "./sample";
 import { prefersWebShare, reportPermalink, scoreBand, shareMessage, shareTarget, writeClipboard, type ShareChannel } from "./share";
 
@@ -50,6 +50,7 @@ const state: {
   /** URL the report was cached under. Falls back to the article source URL. */
   shareArticleUrl: string | null;
   reveal: boolean;
+  remainingMessage: string | null;
 } = {
   lang: "en",
   mode: "paste",
@@ -63,6 +64,7 @@ const state: {
   fixtureId: null,
   shareArticleUrl: null,
   reveal: false,
+  remainingMessage: null,
 };
 
 const mount = document.querySelector<HTMLElement>("#app");
@@ -204,15 +206,19 @@ app.innerHTML = `
         <div class="summary" id="summary" role="group" aria-labelledby="claims-heading"></div>
         <div class="claims-bar">
           <h2 class="claims-heading" id="claims-heading" data-i18n="claimsHeading"></h2>
-          <label class="sort-control">
+          <div class="claims-tools">
+            <button type="button" class="ghost" id="check-remaining" hidden></button>
+            <label class="sort-control">
             <span data-i18n="sortLabel"></span>
             <select id="claim-sort">
               <option value="reading" data-i18n="sortReading"></option>
               <option value="verdict" data-i18n="sortVerdict"></option>
               <option value="confidence" data-i18n="sortConfidence"></option>
             </select>
-          </label>
+            </label>
+          </div>
         </div>
+        <p class="remaining-status" id="remaining-status" role="status" tabindex="-1" hidden></p>
         <div class="claim-list" id="claim-list"></div>
         <button class="ghost show-all" type="button" id="show-all-claims" hidden></button>
         <div class="folds">
@@ -627,6 +633,27 @@ function renderClaims() {
   more.hidden = total <= CLAIM_LIMIT;
   more.textContent = state.showAllClaims ? t(state.lang, "showFewer") : `${t(state.lang, "showAll")} (${total})`;
   more.setAttribute("aria-expanded", String(state.showAllClaims));
+  renderRemaining();
+}
+
+function renderRemaining() {
+  const button = $<HTMLButtonElement>("#check-remaining");
+  const status = $<HTMLElement>("#remaining-status");
+  const segments = state.result?.segments ?? [];
+  const show = canCheckRemaining(segments, state.sample);
+  button.hidden = !show;
+  button.disabled = state.running;
+  button.textContent = state.running ? t(state.lang, "checkRemainingBusy") : t(state.lang, "checkRemaining");
+  const limit = state.result?.meta.creditLimit;
+  const limitMessage =
+    limit === "tavily_monthly"
+      ? t(state.lang, "creditLimitMonth")
+      : limit === "tavily_daily"
+        ? t(state.lang, "creditLimitDay")
+        : "";
+  const message = state.remainingMessage || limitMessage;
+  status.hidden = message.length === 0;
+  status.textContent = message;
 }
 
 function claimCard(segment: SegmentResult): HTMLElement {
@@ -812,6 +839,8 @@ function noticeParts(result: AnalysisResult): string[] {
   if (result.meta.outlet === "satire") parts.push(t(state.lang, "satireBanner"));
   else if (result.meta.outlet === "low-credibility") parts.push(t(state.lang, "lowCredBanner"));
   if (result.truncated) parts.push(t(state.lang, "truncated"));
+  if (result.meta.creditLimit === "tavily_monthly") parts.push(t(state.lang, "creditLimitMonth"));
+  else if (result.meta.creditLimit === "tavily_daily") parts.push(t(state.lang, "creditLimitDay"));
   return parts;
 }
 
@@ -1031,6 +1060,7 @@ function returnToInput() {
   state.result = null;
   state.sample = false;
   state.running = false;
+  state.remainingMessage = null;
   state.openClaimId = null;
   state.claimFilter = "all";
   state.claimSort = "reading";
@@ -1061,6 +1091,27 @@ function showPreview(article: { title: string | null; text: string }) {
   box.hidden = false;
   $<HTMLElement>("#preview-title").textContent = article.title || t(state.lang, "pasted");
   $<HTMLElement>("#preview-body").textContent = article.text;
+}
+
+async function runRemaining() {
+  const prior = state.result;
+  if (!prior || state.running || !canCheckRemaining(prior.segments, state.sample)) return;
+  state.running = true;
+  state.remainingMessage = null;
+  renderRemaining();
+  try {
+    const result = await checkRemainingClaims(prior, state.lang, (event) => setStage(event.stage, event.status, event.done, event.total));
+    state.remainingMessage = null;
+    state.running = false;
+    showReport(result, false);
+  } catch (error) {
+    state.running = false;
+    state.result = prior;
+    state.remainingMessage = presentCaught(error).message;
+    setPhase("result");
+    applyI18n();
+    $<HTMLElement>("#remaining-status").focus();
+  }
 }
 
 async function runFixture(id: FixtureId, instant: boolean) {
@@ -1112,6 +1163,7 @@ async function runAnalysis() {
 
   trackAnalyzeStarted(window.gtag);
   state.running = true;
+  state.remainingMessage = null;
   state.sample = false;
   state.fixtureId = null;
   state.result = null;
@@ -1185,6 +1237,9 @@ $<HTMLElement>("#summary").addEventListener("click", (event) => {
   state.openClaimId = null;
   renderClaims();
   app.querySelector<HTMLButtonElement>(`[data-filter="${state.claimFilter}"]`)?.focus();
+});
+$<HTMLButtonElement>("#check-remaining").addEventListener("click", () => {
+  void runRemaining();
 });
 $<HTMLButtonElement>("#show-all-claims").addEventListener("click", () => {
   state.showAllClaims = !state.showAllClaims;

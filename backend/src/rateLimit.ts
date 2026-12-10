@@ -2,7 +2,14 @@ export const IP_BURST_LIMIT = 3;
 export const IP_BURST_WINDOW_MS = 10 * 60 * 1000;
 export const IP_DAILY_LIMIT = 15;
 export const IP_DAILY_WINDOW_MS = 24 * 60 * 60 * 1000;
+/**
+ * Worst case the X bot still reserves in one step. The site does not.
+ * A fresh Tavily search or extract charges TAVILY_CREDITS_PER_CALL instead,
+ * and a call that never reaches Tavily is refunded.
+ */
 export const TAVILY_CREDITS_PER_ANALYSIS = 12;
+/** One basic Tavily search, or one basic extract of a single URL. */
+export const TAVILY_CREDITS_PER_CALL = 1;
 export const TAVILY_DAILY_CREDITS = 120;
 export const TAVILY_MONTHLY_CREDITS = 950;
 /** A crashed isolate must not hold the per-IP lock forever. */
@@ -134,6 +141,53 @@ export function chargeCredits(
   return { book: next, decision: { ok: true, code: "ok", retryAfter: 0 } };
 }
 
+export interface CreditBalance {
+  remaining: number;
+  code: "ok" | "tavily_daily" | "tavily_monthly";
+  retryAfter: number;
+}
+
+/** Credits still available today and this month. Does not reserve a slot. */
+export function creditHeadroom(
+  book: RateBook,
+  input: { now: number; dailyCreditCap: number; monthlyCreditCap?: number },
+): CreditBalance {
+  const next = structuredClone(book);
+  rollCredits(next, input.now);
+  const monthlyCap = input.monthlyCreditCap ?? TAVILY_MONTHLY_CREDITS;
+  const monthlyLeft = monthlyCap - next.creditsMonthUsed;
+  const dailyLeft = input.dailyCreditCap - next.creditsUsed;
+  if (monthlyLeft < TAVILY_CREDITS_PER_CALL) {
+    return { remaining: Math.max(0, monthlyLeft), code: "tavily_monthly", retryAfter: secondsUntilUtcMonth(input.now) };
+  }
+  if (dailyLeft < TAVILY_CREDITS_PER_CALL) {
+    return { remaining: Math.max(0, dailyLeft), code: "tavily_daily", retryAfter: secondsUntilUtcMidnight(input.now) };
+  }
+  return { remaining: Math.min(monthlyLeft, dailyLeft), code: "ok", retryAfter: 0 };
+}
+
+/** Give back credits for a Tavily call that never reached the provider. */
+export function refundCredits(book: RateBook, input: { now: number; credits: number }): RateBook {
+  const next = structuredClone(book);
+  rollCredits(next, input.now);
+  const credits = Math.max(0, Math.floor(input.credits));
+  next.creditsUsed = Math.max(0, next.creditsUsed - credits);
+  next.creditsMonthUsed = Math.max(0, next.creditsMonthUsed - credits);
+  return next;
+}
+
+export class CreditDenied extends Error {
+  readonly name = "CreditDenied";
+
+  constructor(readonly code: "tavily_daily" | "tavily_monthly") {
+    super(code === "tavily_monthly" ? "Monthly search budget is exhausted." : "Daily search budget is exhausted.");
+  }
+}
+
+export function isCreditDenied(error: unknown): error is CreditDenied {
+  return error instanceof CreditDenied;
+}
+
 export function applyRelease(book: RateBook, ip: string, now: number): RateBook {
   const next = prune(structuredClone(book), now);
   const ledger = next.ips[ip];
@@ -159,9 +213,24 @@ function removeOnce(values: number[], hit: number): void {
   if (index >= 0) values.splice(index, 1);
 }
 
+export interface CreditCharge {
+  now: number;
+  credits: number;
+  dailyCreditCap: number;
+  monthlyCreditCap?: number;
+}
+
 export interface RateGate {
   reserve(input: ReserveInput): RateDecision | Promise<RateDecision>;
   release(ip: string, now: number): void | Promise<void>;
+  /** Drop the per-visitor slot when a later credit check refuses the request. */
+  revert?(ip: string, now: number): void | Promise<void>;
+  /** Charge Tavily credits without taking another per-visitor slot. */
+  charge?(input: CreditCharge): RateDecision | Promise<RateDecision>;
+  /** Return credits for a Tavily call that never reached the provider. */
+  refund?(input: { now: number; credits: number }): void | Promise<void>;
+  /** Credits still available. Does not reserve. */
+  balance?(input: CreditCharge): CreditBalance | Promise<CreditBalance>;
 }
 
 export class MemoryRateGate implements RateGate {
@@ -175,6 +244,24 @@ export class MemoryRateGate implements RateGate {
 
   release(ip: string, now: number): void {
     this.book = applyRelease(this.book, ip, now);
+  }
+
+  revert(ip: string, now: number): void {
+    this.book = applyRevert(this.book, ip, now);
+  }
+
+  charge(input: CreditCharge): RateDecision {
+    const applied = chargeCredits(this.book, input);
+    this.book = applied.book;
+    return applied.decision;
+  }
+
+  refund(input: { now: number; credits: number }): void {
+    this.book = refundCredits(this.book, input);
+  }
+
+  balance(input: CreditCharge): CreditBalance {
+    return creditHeadroom(this.book, input);
   }
 }
 

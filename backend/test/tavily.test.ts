@@ -107,6 +107,48 @@ describe("searchTavily", () => {
     expect(hits.filter((hit) => hit.snippet.includes("5.4 million"))).toHaveLength(2);
   });
 
+  it("spends a credit only for a fresh search and releases it when the network fails", async () => {
+    clearTavilyCache();
+    let spends = 0;
+    let releases = 0;
+    const spend = async () => {
+      spends += 1;
+      return {
+        release: async () => {
+          releases += 1;
+        },
+      };
+    };
+    const failing: typeof fetch = async () => {
+      throw new Error("network down");
+    };
+    await expect(
+      searchTavily({ apiKey: "tavily-test-key", query: "al07 spend miss", fetchImpl: failing, spend }),
+    ).rejects.toThrow(/tavily/i);
+    expect(spends).toBe(1);
+    expect(releases).toBe(1);
+
+    spends = 0;
+    releases = 0;
+    const ok: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            {
+              title: "Aye",
+              url: "https://example.com/al07",
+              content: "Aye reported the harbour fee after a review.",
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    await searchTavily({ apiKey: "tavily-test-key", query: "al07 spend hit", fetchImpl: ok, spend });
+    await searchTavily({ apiKey: "tavily-test-key", query: "al07 spend hit", fetchImpl: ok, spend });
+    expect(spends).toBe(1);
+    expect(releases).toBe(0);
+  });
+
   it("sorts equal-score results by URL and reuses them for a day", async () => {
     clearTavilyCache();
     let calls = 0;

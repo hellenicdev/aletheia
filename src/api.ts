@@ -65,7 +65,33 @@ export async function analyzeArticle(
   onPreview?: (article: ArticlePreview) => void,
   stallMs = ANALYSIS_STALL_MS,
 ): Promise<AnalysisResult> {
-  const response = await fetch(`${trimSlash(BACKEND_URL)}/api/analyze`, {
+  return readAnalysisStream(`${trimSlash(BACKEND_URL)}/api/analyze`, body, onStage, onPreview, stallMs);
+}
+
+/** Checks only claims left "Not checked" and returns the merged report. */
+export async function checkRemainingClaims(
+  result: AnalysisResult,
+  uiLanguage: "en" | "el",
+  onStage: (event: StageEvent) => void = () => {},
+  stallMs = ANALYSIS_STALL_MS,
+): Promise<AnalysisResult> {
+  return readAnalysisStream(
+    `${trimSlash(BACKEND_URL)}/api/analyze/remaining`,
+    { uiLanguage, result },
+    onStage,
+    undefined,
+    stallMs,
+  );
+}
+
+async function readAnalysisStream(
+  url: string,
+  body: unknown,
+  onStage: (event: StageEvent) => void,
+  onPreview: ((article: ArticlePreview) => void) | undefined,
+  stallMs: number,
+): Promise<AnalysisResult> {
+  const response = await fetch(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -98,7 +124,7 @@ export async function analyzeArticle(
   const decoder = new TextDecoder();
   let buffer = "";
   let result: AnalysisResult | null = null;
-  let failure: { message: string; code?: string } | null = null;
+  let failure: { message: string; code?: string; retryAfter?: number } | null = null;
 
   try {
     while (true) {
@@ -114,10 +140,11 @@ export async function analyzeArticle(
         if (parsed.event === "preview") onPreview?.(parsed.data as ArticlePreview);
         if (parsed.event === "result") result = parsed.data as AnalysisResult;
         if (parsed.event === "error") {
-          const data = parsed.data as { message?: string; code?: string };
+          const data = parsed.data as { message?: string; code?: string; retryAfter?: number };
           failure = {
             message: data.message || "The analysis could not be completed.",
             code: typeof data.code === "string" ? data.code : undefined,
+            retryAfter: typeof data.retryAfter === "number" ? data.retryAfter : undefined,
           };
         }
       }
@@ -127,7 +154,12 @@ export async function analyzeArticle(
     throw error;
   }
 
-  if (failure) throw new AnalysisError(failure.message, { code: failure.code });
+  if (failure) {
+    throw new AnalysisError(failure.message, {
+      code: failure.code,
+      retryAfterSeconds: failure.retryAfter,
+    });
+  }
   if (!result) throw new Error("The analysis ended without a result.");
   return result;
 }
