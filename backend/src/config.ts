@@ -21,9 +21,15 @@ export interface Env {
    * this unset so a missing Durable Object binding is a 503, not an in-memory limit.
    */
   ALLOW_MEMORY_LIMITER?: string;
-  /** "true" turns the X mention cron on. Anything else, including "false", is off. */
+  /**
+   * Worker secret, not a wrangler.toml var. Set with `npx wrangler secret put X_BOT_ENABLED`.
+   * Only the exact string "true" turns the X mention cron on. Absent or any other value is off.
+   */
   X_BOT_ENABLED?: string;
-  /** Fresh analyses the bot may start per UTC day. 0 answers from the URL cache only. */
+  /**
+   * Worker secret, not a wrangler.toml var. Set with `npx wrangler secret put X_BOT_DAILY_CAP`.
+   * Fresh analyses the bot may start per UTC day. Absent, blank, or invalid is 0 (cache hits only).
+   */
   X_BOT_DAILY_CAP?: string;
   X_BOT_PER_USER_DAILY?: string;
   X_BOT_MAX_REPLIES_DAILY?: string;
