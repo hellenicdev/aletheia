@@ -61,7 +61,7 @@ export class AnalysisError extends Error {
 }
 
 export async function analyzeArticle(
-  body: { text?: string; url?: string; uiLanguage: "en" | "el" },
+  body: { text?: string; url?: string; uiLanguage: "en" | "el"; refresh?: boolean },
   onStage: (event: StageEvent) => void,
   onPreview?: (article: ArticlePreview) => void,
   stallMs = ANALYSIS_STALL_MS,

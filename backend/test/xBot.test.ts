@@ -356,6 +356,79 @@ describe("x mention bot", () => {
     expect(next?.fresh).toBe(0);
   });
 
+  it("does not reply with a cut-short cached report", async () => {
+    const posts: string[] = [];
+    let analyzed = 0;
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      if ((init?.method ?? "GET") === "POST") posts.push("post");
+      return Response.json({
+        data: [mention({ entities: { urls: [{ expanded_url: "https://apnews.com/a" }] } })],
+      });
+    };
+    const next = await runXBot(ready, {
+      fetchImpl,
+      state: emptyXBot(1),
+      now: () => Date.parse("2026-12-13T08:00:00.000Z"),
+      cache: {
+        async get() {
+          return { ...report(), degraded: true };
+        },
+        async put() {},
+      },
+      analyze: async () => {
+        analyzed += 1;
+        return report();
+      },
+    });
+    expect(posts).toEqual([]);
+    expect(analyzed).toBe(0);
+    expect(next?.fresh).toBe(0);
+    expect(next?.replied).toContain("100");
+  });
+
+  it("analyses again when the cached report was cut short and the cap allows it", async () => {
+    const posts: string[] = [];
+    let analyzed = 0;
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      if ((init?.method ?? "GET") === "POST") {
+        posts.push(JSON.parse(String(init?.body)).text as string);
+        return Response.json({ data: { id: "9" } });
+      }
+      return Response.json({
+        data: [mention({ entities: { urls: [{ expanded_url: "https://apnews.com/a" }] } })],
+      });
+    };
+    const next = await runXBot(
+      { ...ready, X_BOT_DAILY_CAP: "1" },
+      {
+        fetchImpl,
+        state: emptyXBot(1),
+        now: () => Date.parse("2026-12-13T08:00:00.000Z"),
+        cache: {
+          async get() {
+            return { ...report(99), degraded: true };
+          },
+          async put() {},
+        },
+        analyze: async () => {
+          analyzed += 1;
+          return report(40);
+        },
+        gate: {
+          async reserve() {
+            return { ok: true, code: "ok", retryAfter: 0 };
+          },
+          async release() {},
+        },
+      },
+    );
+    expect(analyzed).toBe(1);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toContain("40/100");
+    expect(posts[0]).not.toContain("99/100");
+    expect(next?.fresh).toBe(1);
+  });
+
   it("stays silent on a cache miss when the fresh cap is 0", async () => {
     const posts: string[] = [];
     const state = emptyXBot(1);

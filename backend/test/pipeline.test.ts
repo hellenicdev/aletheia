@@ -1027,6 +1027,8 @@ describe("analyze", () => {
     expect(result.score.verdict.toLowerCase()).toContain("outlet is unknown");
     expect(result.meta.outlet).toBe("unknown");
     expect(result.meta.warnings.some((warning) => /consistency timed out/i.test(warning))).toBe(true);
+    expect(result.meta.consistencyFailed).toBe(true);
+    expect(result.analyzedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   });
 
   it("treats an ERT news URL as opinion when the article category is Απόψεις", async () => {

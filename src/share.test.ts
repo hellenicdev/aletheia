@@ -45,6 +45,9 @@ describe("share text and targets", () => {
     expect(shareMessage("Η Αλήθεια βαθμολόγησε αυτό το άρθρο με {score}/100: {band}", 18, "Χαμηλή")).toContain(
       "18/100: Χαμηλή",
     );
+    expect(
+      shareMessage("Aletheia rated this article {score}/100: {band}", 62, "Mixed", " · checked 12 Mar 2026, 09:30 UTC"),
+    ).toBe("Aletheia rated this article 62/100: Mixed · checked 12 Mar 2026, 09:30 UTC");
   });
 
   it("puts the permalink on each channel", () => {

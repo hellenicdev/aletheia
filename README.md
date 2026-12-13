@@ -144,6 +144,12 @@ A finished analysis also puts those lines on `meta.warnings` when a model or sea
 
 `OPENAI_MODEL` is sent as configured. The default in `wrangler.toml` is `Beam-501B-A23B`. Reflection's chat docs currently show `Beam-1.0-501B-A23B`. If the probe's llm error is HTTP 400, the body says whether that id was rejected.
 
+## Cached reports
+
+A finished analysis is stored for 24 hours. A run that was cut short, marked provisional, or whose consistency check did not finish is stored for 5 minutes. An older cut-short report that has no `analyzedAt` is not served again. The report and the share text include that time when it is present.
+
+`"refresh": true` on `POST /api/analyze` skips the stored report and runs again, through the same visitor and credit limits. A finished report cannot be refreshed until an hour after `analyzedAt`, so a loop cannot spend a search credit on a result that is already complete.
+
 ## Limits
 
 - Article text: 40 to 12,000 characters.

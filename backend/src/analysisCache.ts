@@ -2,28 +2,87 @@ import type { AnalysisResult } from "../../shared/types";
 import { currentPipelineCache, type ResultCache } from "./persistentCache";
 import { PIPELINE_VERSION } from "./version";
 
-const TTL_SECONDS = 24 * 60 * 60;
+/** A finished report can be replayed for a day. */
+export const COMPLETE_CACHE_TTL_SECONDS = 24 * 60 * 60;
+/**
+ * An unfinished report is replayed only long enough to absorb a reload burst.
+ * After this, a share link and the X bot run the analysis again.
+ */
+export const PARTIAL_CACHE_TTL_SECONDS = 5 * 60;
+/** Checking a finished report again waits out this window so a loop cannot drain credits. */
+export const COMPLETE_REFRESH_COOLDOWN_MS = 60 * 60 * 1000;
+
+const TTL_SECONDS = COMPLETE_CACHE_TTL_SECONDS;
 
 export interface AnalysisCache {
   get(pageUrl: string, language?: string): Promise<AnalysisResult | null>;
-  put(pageUrl: string, result: AnalysisResult, language?: string): Promise<void>;
+  put(pageUrl: string, result: AnalysisResult, language?: string, ttlSeconds?: number): Promise<void>;
   getText?(text: string, language: string): Promise<AnalysisResult | null>;
-  putText?(text: string, language: string, result: AnalysisResult): Promise<void>;
+  putText?(text: string, language: string, result: AnalysisResult, ttlSeconds?: number): Promise<void>;
+}
+
+/** Fields the cache decision reads. Older stored rows may omit most of them. */
+export interface CacheableAnalysis {
+  degraded?: boolean;
+  provisional?: boolean;
+  analyzedAt?: string;
+  segments?: { sources?: readonly unknown[]; unverifiableReason?: string | null }[];
+  meta?: {
+    searchDegraded?: boolean;
+    creditLimit?: string | null;
+    consistencyFailed?: boolean;
+    searchStatus?: { state?: string; reason?: string | null };
+  };
 }
 
 /**
- * A transient provider failure must not be replayed for a day. An ok search is
- * cached. A partial search is cached only when a cited source survived.
- * Unavailable and out-of-credits results are not.
+ * A finished report is cached for a day. A cut-short, provisional, or
+ * consistency-failed report is cached for a few minutes. Unavailable and
+ * out-of-credits reports are not cached, so a retry after recovery runs again.
  */
-export function shouldCacheAnalysis(result: {
-  segments: { sources: readonly unknown[] }[];
-  meta: { searchStatus: { state: string; reason: string | null } };
-}): boolean {
-  const { state, reason } = result.meta.searchStatus;
-  if (state === "unavailable" || reason === "out_of_credits") return false;
-  if (state === "ok") return true;
-  return result.segments.some((segment) => segment.sources.length > 0);
+export function isCompleteAnalysis(result: CacheableAnalysis): boolean {
+  if (result.degraded === true) return false;
+  if (result.provisional === true) return false;
+  if (result.meta?.consistencyFailed === true) return false;
+  if (result.meta?.searchDegraded === true) return false;
+  if (result.meta?.creditLimit) return false;
+  const status = result.meta?.searchStatus;
+  if (!status || status.state !== "ok" || status.reason) return false;
+  return !result.segments?.some((segment) => segment.unverifiableReason === "check_failed");
+}
+
+function isJudgedAnalysis(result: CacheableAnalysis): boolean {
+  return (
+    Boolean(result.meta?.searchStatus) ||
+    typeof result.degraded === "boolean" ||
+    typeof result.provisional === "boolean"
+  );
+}
+
+export function analysisCacheTtlSeconds(result: CacheableAnalysis): number | null {
+  const status = result.meta?.searchStatus;
+  if (result.meta?.creditLimit) return null;
+  if (status?.state === "unavailable" || status?.reason === "out_of_credits") return null;
+  if (!isJudgedAnalysis(result)) return null;
+  return isCompleteAnalysis(result) ? COMPLETE_CACHE_TTL_SECONDS : PARTIAL_CACHE_TTL_SECONDS;
+}
+
+export function shouldCacheAnalysis(result: CacheableAnalysis): boolean {
+  return analysisCacheTtlSeconds(result) !== null;
+}
+
+/**
+ * A stored row may be served. Unfinished rows are served only inside the
+ * short TTL, and a legacy unfinished row with no timestamp is not served.
+ * A row from before these fields existed, with no verdict, keeps its entry.
+ */
+export function usableCachedAnalysis(result: CacheableAnalysis, now: number): boolean {
+  if (!isJudgedAnalysis(result)) return true;
+  if (isCompleteAnalysis(result)) return true;
+  const at = Date.parse(result.analyzedAt ?? "");
+  if (!Number.isFinite(at)) return false;
+  const age = now - at;
+  return age >= 0 && age < PARTIAL_CACHE_TTL_SECONDS * 1000;
 }
 
 /** Writes a finished analysis when the search result is safe to replay. */
@@ -33,10 +92,11 @@ export function storeAnalysis(
   language: "en" | "el",
   result: AnalysisResult,
 ): Promise<void> | undefined {
-  if (!shouldCacheAnalysis(result)) return undefined;
+  const ttl = analysisCacheTtlSeconds(result);
+  if (ttl === null) return undefined;
   const writes: Promise<void>[] = [];
   if (input.url) {
-    writes.push(cache.put(input.url, result, language));
+    writes.push(cache.put(input.url, result, language, ttl));
     const canonical = result.article?.sourceUrl;
     if (
       typeof canonical === "string" &&
@@ -44,10 +104,10 @@ export function storeAnalysis(
       normaliseAnalysisUrl(canonical) !== normaliseAnalysisUrl(input.url)
     ) {
       // Share links use the article URL. A redirect must still hit this report.
-      writes.push(cache.put(canonical, result, language));
+      writes.push(cache.put(canonical, result, language, ttl));
     }
   } else if (input.text && cache.putText) {
-    writes.push(cache.putText(input.text, language, result));
+    writes.push(cache.putText(input.text, language, result, ttl));
   }
   if (writes.length === 0) return undefined;
   return Promise.all(writes).then(() => undefined);
@@ -139,13 +199,13 @@ export function cacheApiAnalysisCache(): AnalysisCache {
         return null;
       }
     },
-    async put(pageUrl, result, language = "en") {
+    async put(pageUrl, result, language = "en", ttlSeconds = TTL_SECONDS) {
       const cache = workerCache();
       if (!cache) return;
       await cache.put(
         new Request(analysisCacheUrl(pageUrl, language)),
         new Response(JSON.stringify(result), {
-          headers: { "Cache-Control": `public, max-age=${TTL_SECONDS}` },
+          headers: { "Cache-Control": `public, max-age=${ttlSeconds}` },
         }),
       );
     },
@@ -160,13 +220,13 @@ export function cacheApiAnalysisCache(): AnalysisCache {
         return null;
       }
     },
-    async putText(text, language, result) {
+    async putText(text, language, result, ttlSeconds = TTL_SECONDS) {
       const cache = workerCache();
       if (!cache) return;
       await cache.put(
         new Request(await textAnalysisCacheUrl(text, language)),
         new Response(JSON.stringify(result), {
-          headers: { "Cache-Control": `public, max-age=${TTL_SECONDS}` },
+          headers: { "Cache-Control": `public, max-age=${ttlSeconds}` },
         }),
       );
     },

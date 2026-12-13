@@ -2,7 +2,14 @@ import { isRecord } from "../../shared/json";
 import { encodeSseEvent } from "../../shared/sse";
 import { LABELS, type EvidenceMode, type Label } from "../../shared/labels";
 import type { AnalysisResult, ArticlePreview, SegmentResult, StageName } from "../../shared/types";
-import { cacheApiAnalysisCache, storeAnalysis, type AnalysisCache } from "./analysisCache";
+import {
+  COMPLETE_REFRESH_COOLDOWN_MS,
+  cacheApiAnalysisCache,
+  isCompleteAnalysis,
+  storeAnalysis,
+  usableCachedAnalysis,
+  type AnalysisCache,
+} from "./analysisCache";
 import { PIPELINE_VERSION } from "./version";
 import { errorFields, logEvent } from "./log";
 import { searchReport } from "./searchReport";
@@ -37,7 +44,12 @@ import {
 import type { TavilySpend } from "./tavily";
 import { resolveFetch } from "./runtime";
 import { assertPublicHttpUrl } from "./ssrf";
-import { analysisFailedMessage, analysisInterruptedMessage, analysisTimeoutMessage } from "../../shared/messages";
+import {
+  analysisFailedMessage,
+  analysisInterruptedMessage,
+  analysisTimeoutMessage,
+  refreshCooldownMessage,
+} from "../../shared/messages";
 import { runXBot } from "./xBot";
 
 export { IpRateLimiter, PipelineCache, TavilyCredits };
@@ -58,7 +70,10 @@ export interface HandlerDeps {
   gate?: RateGate;
   /** Test hook. Production uses the ANALYZE_IP binding (3 per 60 seconds). */
   ipLimit?: { limit(options: { key: string }): Promise<{ success: boolean }> };
-  /** Same URL on this pipeline version, for 24 hours. A hit skips the per-IP quota. */
+  /**
+   * Same URL on this pipeline version. A finished report is kept for 24 hours.
+   * An unfinished one is kept for a few minutes. A hit skips the per-IP quota.
+   */
   analysisCache?: AnalysisCache;
 }
 
@@ -152,7 +167,7 @@ export async function handleRequest(
   const now = deps.now ?? Date.now;
   const key = clientKey(request);
 
-  let input: AnalyzeInput;
+  let input: AnalyzeInput & { refresh: boolean };
   try {
     const raw = await readRequestBody(request, LIMITS.maxBodyBytes);
     const parsed = JSON.parse(raw) as unknown;
@@ -164,6 +179,7 @@ export async function handleRequest(
       text: typeof record.text === "string" ? record.text : undefined,
       url: typeof record.url === "string" ? record.url : undefined,
       uiLanguage: typeof record.uiLanguage === "string" ? record.uiLanguage : undefined,
+      refresh: record.refresh === true,
     };
   } catch (error) {
     if (error instanceof HttpError && error.status === 413) {
@@ -178,12 +194,29 @@ export async function handleRequest(
 
   if (env.PIPELINE_CACHE) bindDurableCaches(env.PIPELINE_CACHE);
   const analysisCache = deps.analysisCache ?? cacheApiAnalysisCache();
-  if (input.url) {
-    const cached = await analysisCache.get(input.url, lang);
-    if (cached) return streamResponse(cors, (send) => send("result", cached), "hit");
-  } else if (input.text && analysisCache.getText) {
-    const cached = await analysisCache.getText(input.text, lang);
-    if (cached) return streamResponse(cors, (send) => send("result", cached), "hit");
+  const cached = input.url
+    ? await analysisCache.get(input.url, lang)
+    : input.text && analysisCache.getText
+      ? await analysisCache.getText(input.text, lang)
+      : null;
+  const usable = cached && usableCachedAnalysis(cached, now()) ? cached : null;
+  if (usable && !input.refresh) {
+    return streamResponse(cors, (send) => send("result", usable), "hit");
+  }
+  if (input.refresh && usable && isCompleteAnalysis(usable)) {
+    const checkedAt = Date.parse(usable.analyzedAt ?? "");
+    if (Number.isFinite(checkedAt)) {
+      const age = now() - checkedAt;
+      if (age >= 0 && age < COMPLETE_REFRESH_COOLDOWN_MS) {
+        const retryAfter = Math.max(1, Math.ceil((COMPLETE_REFRESH_COOLDOWN_MS - age) / 1000));
+        return jsonResponse(
+          { error: refreshCooldownMessage(lang, retryAfter), code: "refresh_cooldown", retryAfter },
+          429,
+          cors,
+          { "Retry-After": String(retryAfter) },
+        );
+      }
+    }
   }
 
   if (!limiterReady(env, deps.gate)) {
@@ -931,7 +964,8 @@ async function cachedLookup(url: URL, env: Env, cors: Headers, deps: HandlerDeps
   if (env.PIPELINE_CACHE) bindDurableCaches(env.PIPELINE_CACHE);
   const cache = deps.analysisCache ?? cacheApiAnalysisCache();
   const hit = await cache.get(page, lang);
-  if (!hit) return jsonResponse({ cached: false }, 200, cors);
+  const nowMs = deps.now?.() ?? Date.now();
+  if (!hit || !usableCachedAnalysis(hit, nowMs)) return jsonResponse({ cached: false }, 200, cors);
   return jsonResponse({ cached: true, result: hit }, 200, cors);
 }
 

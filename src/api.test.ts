@@ -181,6 +181,28 @@ describe("check remaining claims", () => {
   });
 });
 
+describe("refresh", () => {
+  it("asks the worker to skip the cache", async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { refresh?: boolean; url?: string };
+      expect(body.refresh).toBe(true);
+      expect(body.url).toBe("https://example.com/story");
+      return new Response(JSON.stringify({ error: "later", code: "refresh_cooldown", retryAfter: 600 }), {
+        status: 429,
+        headers: { "Content-Type": "application/json", "Retry-After": "600" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const error = await analyzeArticle(
+      { url: "https://example.com/story", uiLanguage: "en", refresh: true },
+      () => {},
+    ).catch((caught) => caught);
+    expect(error).toBeInstanceOf(AnalysisError);
+    expect(error.code).toBe("refresh_cooldown");
+    expect(error.retryAfterSeconds).toBe(600);
+  });
+});
+
 describe("cached report lookup", () => {
   it("reads a shared report from the cache and does not start an analysis", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
