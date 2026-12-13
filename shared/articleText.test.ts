@@ -51,7 +51,7 @@ describe("cleanArticleText", () => {
       "Our personalization engine recommends more stories from the politics desk.",
       "Get email alerts when this story is updated throughout the day.",
       "",
-      "Η κυβέρνηση ανακοίνωσε νέο πλαίσιο για τον τουρισμό μετά τη σύνοδο. Εκδόσεις Καθημερινής Reimagine Tourism πακέτα για επισκέπτες.",
+      "Η κυβέρνηση ανακοίνωσε νέο πλαίσιο για τον τουρισμό μετά τη σύνοδο των υπουργών. Εκδόσεις Καθημερινής Reimagine Tourism πακέτα για επισκέπτες.",
       "",
       "The coastal plant received a federal loan that will fund the restart, according to the filing released on Monday.",
       "",
@@ -246,6 +246,9 @@ describe("cleanArticleText", () => {
     expect(isChromeLine("Κόσμος")).toBe(true);
     expect(isChromeLine("Home")).toBe(true);
     expect(isChromeLine("Share prices fell 12%")).toBe(false);
+    const quoted = "Μητσοτάκης — δήλωσε ότι η συμφωνία υπογράφηκε χθες το βράδυ στην Άγκυρα και ισχύει από σήμερα.";
+    expect(cleanArticleText(quoted)).toContain("δήλωσε");
+    expect(cleanArticleText("The minister said the treaty was signed last night.")).toContain("said");
   });
 
   it("keeps a title headline that has no sentence punctuation", () => {

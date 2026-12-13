@@ -45,7 +45,7 @@ export function passageTone(text: string): number {
     if (matches) weight += rule.weight * matches.length;
   }
   const question = /[?]/.test(text) || (/;/.test(text) && /[\u0370-\u03FF]/.test(text));
-  if (question && /\b(?:why|how dare|what kind|γιατί|πώς τολμ)/i.test(text)) weight += 1.5;
+  if (question && /(?<![\p{L}\p{N}_])(?:why|how dare|what kind|γιατί|πώς τολμ)/iu.test(text)) weight += 1.5;
   const words = Math.max(1, text.trim().split(/\s+/).filter(Boolean).length);
   const density = (weight / words) * 12;
   const score = clamp(Math.round(100 - density * 22), 5, 100);

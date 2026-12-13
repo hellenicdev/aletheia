@@ -44,7 +44,7 @@ export function isChromeLine(text: string): boolean {
 }
 
 const MENU_BLOB =
-  /\b(?:Εκδόσεις|Reimagine Tourism|Our personalization engine|Get email alerts|Popular articles|Google Tag Manager|Essential cookies)\b/i;
+  /(?<![\p{L}\p{N}_])(?:Εκδόσεις|Reimagine Tourism|Our personalization engine|Get email alerts|Popular articles|Google Tag Manager|Essential cookies)(?![\p{L}\p{N}_])/iu;
 
 const REFERENCE_HEADING =
   /^(?:references|sources|popular articles|related articles|related stories|related posts|you may also like|you might also like|read more|also read|more stories|more from|trending|end of article|about the author|σχετικά άρθρα|σχετικά θέματα|διαβάστε επίσης|διαβάστε περισσότερα|δείτε επίσης|περισσότερα άρθρα)$/iu;
@@ -315,7 +315,7 @@ function isLinkTitle(text: string): boolean {
   if (!/[–—|:]/.test(value)) return false;
   if (/,/.test(value)) return false;
   if (/[.!?]/.test(value.slice(0, -1))) return false;
-  if (/\b(was|were|is|are|said|says|voted|will|have|has|had|ανακοίνωσε|είπε|δήλωσε)\b/iu.test(value)) {
+  if (/(?<![\p{L}\p{N}_])(?:was|were|is|are|said|says|voted|will|have|has|had|ανακοίνωσε|είπε|δήλωσε)(?![\p{L}\p{N}_])/iu.test(value)) {
     return false;
   }
   return value.split(/\s+/).length <= 10;
@@ -374,7 +374,7 @@ function isLooseHeadline(text: string): boolean {
   if (!value || value.length > 140 || /[.!?…]/.test(value) || /,/.test(value)) return false;
   const words = value.split(/\s+/);
   if (words.length < 2 || words.length > 14) return false;
-  return !/\b(was|were|is|are|said|says|will|have|has|had|είπε|δήλωσε|ανακοίνωσε|είναι|ήταν)\b/iu.test(value);
+  return !/(?<![\p{L}\p{N}_])(?:was|were|is|are|said|says|will|have|has|had|είπε|δήλωσε|ανακοίνωσε|είναι|ήταν)(?![\p{L}\p{N}_])/iu.test(value);
 }
 
 function matchesTitleLine(text: string, title: string): boolean {

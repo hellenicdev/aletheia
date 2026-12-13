@@ -1,10 +1,10 @@
 import type { ClaimType } from "./labels";
 
 const FACTUAL =
-  /\b(?:located|completed|voted|according|percent|million|billion|capital|rescued|killed|issued|announced)\b|\b(?:ψήφισ|ανακοίνωσ|σκοτώ|διασώ)\p{L}*/iu;
+  /(?<![\p{L}\p{N}_])(?:located|completed|voted|according|percent|million|billion|capital|rescued|killed|issued|announced)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:ψήφισ|ανακοίνωσ|σκοτώ|διασώ)\p{L}*/iu;
 const FACTUAL_FIGURE = /\b(?:1[89]|20)\d{2}\b|\d+(?:[.,]\d+)?\s*(?:%|€|\$|£)/;
 const DATE_FILLER =
-  /\b(?:check|look at|mark) the calendar\b|\bit is (?:now |already )?(?:19|20)\d{2}\b|\bthe year is (?:19|20)\d{2}\b|\bas of (?:19|20)\d{2}\b|ημερολόγι\p{L}*|είναι(?:\s+\p{L}+){0,2}\s+(?:το\s+)?(?:19|20)\d{2}/iu;
+  /(?<![\p{L}\p{N}_])(?:check|look at|mark) the calendar(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])it is (?:now |already )?(?:19|20)\d{2}(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])the year is (?:19|20)\d{2}(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])as of (?:19|20)\d{2}(?![\p{L}\p{N}_])|ημερολόγι\p{L}*|είναι(?:\s+\p{L}+){0,2}\s+(?:το\s+)?(?:19|20)\d{2}/iu;
 const RHETORICAL =
   /(?<![\p{L}\p{N}_])without (?:a )?doubt(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])undoubtedly(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])breathtaking(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:fuck(?:ing)?|shit(?:ty)?|bastards?|pricks?|snivel(?:ing|ling)?|assholes?)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])χωρίς αμφιβολία(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])αναμφίβολα(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])συγκλονιστικ|(?<![\p{L}\p{N}_])(?:γαμ\p{L}*|σκατ\p{L}*|μαλακ\p{L}*)/iu;
 const OPINION =
@@ -44,14 +44,14 @@ const PRIVATE_NARRATIVE =
   /\b[\p{Lu}][\p{L}'’-]{2,}'s\s+(?:school|home|family|flat|house|mum|dad|mother|father)\b/u;
 const WHO_EXPERIENCE = /\bwho (?:has |had |have )?(?:been |started |used |smoked |vaped |quit )/i;
 const FIRST_PERSON =
-  /\b(?:i|i've|i’ve|i'm|i’m|i am|i was|i had|i have|i'd|i’d|my|we|we've|we're|our|εγώ|μου|έχω|είμαι|ήμουν)\b/iu;
+  /(?<![\p{L}\p{N}_])(?:i|i've|i’ve|i'm|i’m|i am|i was|i had|i have|i'd|i’d|my|we|we've|we're|our|εγώ|μου|έχω|είμαι|ήμουν)(?![\p{L}\p{N}_])/iu;
 const INDIVIDUAL_FIRST =
-  /\b(?:i|i've|i’ve|i'm|i’m|i am|i was|i had|i have|i'd|i’d|my|εγώ|μου|έχω|είμαι|ήμουν)\b/iu;
+  /(?<![\p{L}\p{N}_])(?:i|i've|i’ve|i'm|i’m|i am|i was|i had|i have|i'd|i’d|my|εγώ|μου|έχω|είμαι|ήμουν)(?![\p{L}\p{N}_])/iu;
 const PRIVATE_ROLE =
-  /\b(?:teacher|student|pupil|nurse|mother|father|mum|dad|resident|smoker|vaper|woman|man|girl|boy|teenager|pensioner|δάσκαλος|μαθητ\p{L}*|μητέρα|πατέρας)\b/iu;
+  /(?<![\p{L}\p{N}_])(?:teacher|student|pupil|nurse|mother|father|mum|dad|resident|smoker|vaper|woman|man|girl|boy|teenager|pensioner|δάσκαλος|μαθητ\p{L}*|μητέρα|πατέρας)(?![\p{L}\p{N}_])/iu;
 
 const PUBLIC_ROLE =
-  /\b(?:chief|administrator|spokesperson|spokesman|spokeswoman|minister|secretary|professor|archaeologist|scientists?|experts?|officials?|directors?|agenc(?:y|ies)|mayor|governor|president|senator|commissioner|regulator|researcher|historian|EPA)\b|υπουργ\p{L}*|αρχαιολόγ\p{L}*|εκπρόσωπ\p{L}*|καθηγητ\p{L}*|ερευνητ\p{L}*|δήμαρχ\p{L}*/iu;
+  /(?<![\p{L}\p{N}_])(?:chief|administrator|spokesperson|spokesman|spokeswoman|minister|secretary|professor|archaeologist|scientists?|experts?|officials?|directors?|agenc(?:y|ies)|mayor|governor|president|senator|commissioner|regulator|researcher|historian|EPA)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:υπουργ\p{L}*|αρχαιολόγ\p{L}*|εκπρόσωπ\p{L}*|καθηγητ\p{L}*|ερευνητ\p{L}*|δήμαρχ\p{L}*)/iu;
 
 /** Officials, experts, and spokespeople stay checkable. Personal is only a private individual. */
 function isPublicRole(text: string): boolean {
@@ -94,7 +94,7 @@ export function isDateFiller(text: string): boolean {
   const stripped = value
     .replace(DATE_FILLER, " ")
     .replace(/\b(?:19|20)\d{2}\b/g, " ")
-    .replace(/\b(?:it|is|the|and|but|now|already|year|today|check|calendar|look|at|date|time|είναι|το|και|αλλά|ήδη|έτος|σήμερα|ημερολόγιο)\b/giu, " ");
+    .replace(/(?<![\p{L}\p{N}_])(?:it|is|the|and|but|now|already|year|today|check|calendar|look|at|date|time|είναι|το|και|αλλά|ήδη|έτος|σήμερα|ημερολόγιο)(?![\p{L}\p{N}_])/giu, " ");
   const words = stripped
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
@@ -185,7 +185,7 @@ export function looksLikeOpinionSection(url: string | null, title: string | null
 }
 
 const OPINION_SECTION =
-  /αποψεις|αποψη|σχολιο|γνωμες|δημοσιο\s*βημα|αρθρογραφια|\bopinions?\b|\bapopseis\b|\bgnomes?\b|\bcommentisfree\b|\bcolumns?\b/;
+  /αποψεις|αποψη|σχολιο|γνωμες|δημοσιο\s*βημα|αρθρογραφια|(?<![\p{L}\p{N}_])(?:opinions?|apopseis|gnomes?|commentisfree|columns?)(?![\p{L}\p{N}_])/u;
 
 function withoutMarks(value: string): string {
   return value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();

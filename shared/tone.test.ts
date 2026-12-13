@@ -21,4 +21,11 @@ describe("passageTone", () => {
   it("penalises Greek insults", () => {
     expect(passageTone("Αυτό το σχέδιο είναι γελοίο και απαράδεκτο για κάθε κάτοικο της πόλης.")).toBeLessThan(80);
   });
+
+  it("hears a Greek rhetorical question the same way as an English one", () => {
+    const english = passageTone("Why would the council hide the vote?");
+    const greek = passageTone("Γιατί θα έκρυβε το συμβούλιο την ψηφοφορία;");
+    expect(english).toBeLessThan(100);
+    expect(greek).toBeLessThan(100);
+  });
 });

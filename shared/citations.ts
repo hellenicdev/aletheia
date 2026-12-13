@@ -365,7 +365,7 @@ const WORD_NUMBER: Record<string, string> = {
 };
 
 const NEGATION =
-  /\b(?:not|no|never|denied|denies|incorrect|wrong|false|instead|rather|wasn't|isn't|aren't|didn't|don't|cannot|can't|without|unlike)\b|δεν|όχι|αντί|ούτε/iu;
+  /(?<![\p{L}\p{N}_])(?:not|no|never|denied|denies|incorrect|wrong|false|instead|rather|wasn't|isn't|aren't|didn't|don't|cannot|can't|without|unlike|δεν|όχι|αντί|ούτε)(?![\p{L}\p{N}_])/iu;
 
 function tokenOverlaps(token: string, others: Set<string>): boolean {
   if (others.has(token)) return true;
@@ -389,7 +389,7 @@ function contentTokens(text: string): Set<string> {
 }
 
 const STATISTIC =
-  /(?:%|€|\$|£|\b(?:million|billion|thousand|percent|per cent|εκατομμ\p{L}*|δισ\p{L}*|χιλιάδ\p{L}*)\b)/iu;
+  /(?:%|€|\$|£|(?<![\p{L}\p{N}_])(?:million|billion|thousand|percent|per cent|εκατομμ\p{L}*|δισ\p{L}*|χιλιάδ\p{L}*)(?![\p{L}\p{N}_]))/iu;
 
 /** A count, rate, or percentage. "4.9 million adults smoke" is one of these. */
 export function isStatisticalClaim(text: string): boolean {
@@ -529,7 +529,7 @@ function quantityTokens(text: string): Set<string> {
 }
 
 const MATERIAL_CONDITION =
-  /\b(?:critical|died|dead|killed|injured|wounded|hospitali[sz]ed|arrested|missing|drowned)\b|κρίσιμ\p{L}*|πέθαν\p{L}*|νεκρ\p{L}*|σκοτώ\p{L}*|τραυματ\p{L}*|νοσηλεύ\p{L}*|συνελήφ\p{L}*|αγνοούμ\p{L}*|πνίγηκ\p{L}*/giu;
+  /(?<![\p{L}\p{N}_])(?:critical|died|dead|killed|injured|wounded|hospitali[sz]ed|arrested|missing|drowned|κρίσιμ\p{L}*|πέθαν\p{L}*|νεκρ\p{L}*|σκοτώ\p{L}*|τραυματ\p{L}*|νοσηλεύ\p{L}*|συνελήφ\p{L}*|αγνοούμ\p{L}*|πνίγηκ\p{L}*)/giu;
 
 const MAGNITUDE_UNIT =
   /(?:%|percent|per cent|million|billion|thousand|miles?|kilomet(?:er|re)s?|χλμ|εκατομμ\p{L}*|δισ\p{L}*)/iu;
@@ -652,8 +652,8 @@ function coreQuantityTokens(claim: string): Set<string> {
 function contradictedCore(claim: string, surface: string): boolean {
   const claimLower = claim.toLowerCase();
   const surfaceLower = surface.toLowerCase();
-  const claimsRescue = /\brescued\b|διασώ/u.test(claimLower);
-  const surfaceRescue = /\brescued\b|διασώ/u.test(surfaceLower);
+  const claimsRescue = /(?<![\p{L}\p{N}_])(?:rescued|διασώ)/u.test(claimLower);
+  const surfaceRescue = /(?<![\p{L}\p{N}_])(?:rescued|διασώ)/u.test(surfaceLower);
   if (claimsRescue && /\b(?:died|dead|killed|drowned)\b/.test(surfaceLower) && !surfaceRescue) return true;
   for (const match of claim.matchAll(/(\d+(?:[.,]\d+)?)\s*(miles?|million|billion|percent|%)/gi)) {
     const number = match[1].replace(",", ".");
