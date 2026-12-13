@@ -3,7 +3,16 @@ import type { EvidenceItem } from "../../shared/citations";
 import { focusPassage, passageAddsFigure, passageMissesFigure } from "../../shared/passages";
 import { queryCacheKey } from "../../shared/query";
 import { BudgetExhausted, isBudgetExhausted } from "./budget";
-import { capOutbound, combineSignals, deadlineReached, fetchSignal, isDeadline, raceAbort, readBody } from "./deadline";
+import {
+  capOutbound,
+  deadlineReached,
+  fetchSignal,
+  isDeadline,
+  isProviderTimeout,
+  raceAbort,
+  raceProvider,
+  readBody,
+} from "./deadline";
 import { currentPipelineCache, type ResultCache } from "./persistentCache";
 import { PIPELINE_VERSION } from "./version";
 import { HttpError, UpstreamError, redactSecret } from "./errors";
@@ -19,7 +28,38 @@ const searchCache = new Map<string, { at: number; hits: EvidenceItem[] }>();
 const scrapeCache = new Map<string, { at: number; page: ScrapedPage }>();
 const verifyCache = new Map<string, { at: number; verdict: CachedVerdict }>();
 const queryMemory = new Map<string, { at: number; query: string }>();
-let queue: Promise<void> = Promise.resolve();
+
+/**
+ * Serialises Firecrawl calls for one analysis. Another request has its own queue,
+ * so a slow scrape does not make the next visitor wait. The isolate-wide token
+ * bucket is still the rate limit.
+ */
+export interface RequestQueue {
+  enqueue<T>(job: () => Promise<T>, deadline?: AbortSignal): Promise<T>;
+}
+
+export function createRequestQueue(): RequestQueue {
+  let tail: Promise<void> = Promise.resolve();
+  return {
+    enqueue<T>(job: () => Promise<T>, deadline?: AbortSignal): Promise<T> {
+      const previous = tail;
+      let release: () => void = () => {};
+      const slot = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      tail = slot;
+      return (async () => {
+        try {
+          await raceAbort(previous, deadline);
+          if (deadline?.aborted) throw deadlineReached();
+          return await job();
+        } finally {
+          release();
+        }
+      })();
+    },
+  };
+}
 
 /** Request-scoped note that Firecrawl rejected the call, so later searches do not wait. */
 export interface ProviderGate {
@@ -62,26 +102,8 @@ export function clearSearchCache(): void {
   resetOutboundBudget();
 }
 
-/**
- * One Firecrawl call at a time. The slot is released when the job finishes or
- * when `signal` aborts, so a fetch that never resolves cannot pin later calls.
- */
-function enqueue<T>(job: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-  const previous = queue;
-  let release: () => void = () => {};
-  const slot = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  queue = slot;
-  return (async () => {
-    try {
-      await raceAbort(previous, signal);
-      if (signal?.aborted) throw deadlineReached();
-      return await raceAbort(job(), signal);
-    } finally {
-      release();
-    }
-  })();
+function requestQueue(queue?: RequestQueue): RequestQueue {
+  return queue ?? createRequestQueue();
 }
 
 async function pause(ms: number, signal?: AbortSignal): Promise<void> {
@@ -98,12 +120,6 @@ async function pause(ms: number, signal?: AbortSignal): Promise<void> {
   } finally {
     if (timer) clearTimeout(timer);
   }
-}
-
-function operationSignal(timeoutMs: number, parent?: AbortSignal): AbortSignal {
-  const timeout = fetchSignal(timeoutMs);
-  if (!parent) return timeout;
-  return combineSignals([timeout, parent]);
 }
 
 function testsSkipWait(): boolean {
@@ -145,6 +161,8 @@ export async function searchWeb(options: {
   claim?: string;
   /** Health checks must hit Firecrawl. A cached hit is not evidence the provider is up. */
   bypassCache?: boolean;
+  /** Shared by every Firecrawl call in one analysis. Omitted calls do not share a queue. */
+  queue?: RequestQueue;
 }): Promise<EvidenceItem[]> {
   const query = options.query.trim().slice(0, 240);
   if (!query) return [];
@@ -181,9 +199,9 @@ export async function searchWeb(options: {
   if (options.canSpend && !options.canSpend()) {
     throw new BudgetExhausted();
   }
-  const signal = operationSignal(timeoutMs, options.signal);
-  const response = await enqueue(async () => {
-    await acquireOutbound(pause, signal);
+  const deadline = options.signal;
+  const response = await requestQueue(options.queue).enqueue(async () => {
+    await acquireOutbound(pause, deadline);
     return firecrawlPost(
       `${FIRECRAWL_API}/v2/search`,
       payload,
@@ -192,12 +210,12 @@ export async function searchWeb(options: {
       timeoutMs,
       options.retryDelayMs ?? 500,
       options.canSpend,
-      signal,
+      deadline,
     );
-  }, signal);
+  }, deadline);
   const text = response.ok
-    ? await readBody(response, signal, capOutbound(options.timeoutMs))
-    : await readFailureBody(response, signal);
+    ? await readBody(response, deadline, timeoutMs)
+    : await readFailureBody(response, deadline);
   if (!response.ok) {
     rememberProviderFailure(options.gate, response.status, text);
     const detail = options.gate?.block?.detail || text;
@@ -246,13 +264,14 @@ async function firecrawlPost(
     }
     try {
       const timeoutSignal = fetchSignal(timeoutMs);
-      const response = await raceAbort(
+      const response = await raceProvider(
         fetchImpl(url, {
           method: "POST",
           headers: firecrawlHeaders(apiKey.trim()),
           body: JSON.stringify(payload),
           signal: timeoutSignal,
         }),
+        timeoutSignal,
         signal,
       );
       if (response.status === 429 && attempt < 1) {
@@ -264,7 +283,7 @@ async function firecrawlPost(
       return response;
     } catch (error) {
       lastError = error;
-      if (isDeadline(error) || isBudgetExhausted(error)) throw error;
+      if (isDeadline(error) || isBudgetExhausted(error) || isProviderTimeout(error)) throw error;
       break;
     }
   }
@@ -298,6 +317,7 @@ export async function scrapeArticle(options: {
   canSpend?: () => boolean;
   charge?: CacheCharge;
   gate?: ProviderGate;
+  queue?: RequestQueue;
 }): Promise<ScrapedPage> {
   const pageUrl = assertPublicHttpUrl(options.url);
   const cacheKey = scrapeCacheKey(pageUrl.toString());
@@ -315,9 +335,9 @@ export async function scrapeArticle(options: {
     return page;
   }
   const timeoutMs = capOutbound(options.timeoutMs);
-  const signal = operationSignal(timeoutMs, options.signal);
-  const response = await enqueue(async () => {
-    await acquireOutbound(pause, signal);
+  const deadline = options.signal;
+  const response = await requestQueue(options.queue).enqueue(async () => {
+    await acquireOutbound(pause, deadline);
     return firecrawlPost(
       `${FIRECRAWL_API}/v2/scrape`,
       {
@@ -351,12 +371,12 @@ export async function scrapeArticle(options: {
       timeoutMs,
       500,
       options.canSpend,
-      signal,
+      deadline,
     );
-  }, signal);
+  }, deadline);
   const text = response.ok
-    ? await readBody(response, signal, capOutbound(options.timeoutMs))
-    : await readFailureBody(response, signal);
+    ? await readBody(response, deadline, timeoutMs)
+    : await readFailureBody(response, deadline);
   if (!response.ok) {
     rememberProviderFailure(options.gate, response.status, text);
     if (response.status === 401 || response.status === 403) {

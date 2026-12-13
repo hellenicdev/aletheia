@@ -4,6 +4,7 @@ import type { UiLanguage } from "../../shared/labels";
 import { pageUnreadMessage } from "../../shared/messages";
 import { isBudgetExhausted } from "./budget";
 import { fetchSignal, isDeadline, raceAbort } from "./deadline";
+import type { RequestQueue } from "./firecrawl";
 import { scrapeArticle, type CacheCharge, type ProviderGate } from "./firecrawl";
 import { LIMITS } from "./limits";
 import { HttpError } from "./errors";
@@ -169,6 +170,8 @@ export async function fetchArticle(
   tavilyKey?: string,
   tavilyGate?: TavilyGate,
   spend?: TavilySpend,
+  queue?: RequestQueue,
+  scrapeTimeoutMs?: number,
 ): Promise<ExtractedArticle> {
   assertPublicHttpUrl(rawUrl);
   const key = apiKey?.trim();
@@ -180,10 +183,11 @@ export async function fetchArticle(
         apiKey: key,
         fetchImpl,
         signal,
-        timeoutMs: 20_000,
+        timeoutMs: scrapeTimeoutMs ?? 20_000,
         canSpend,
         charge,
         gate,
+        queue,
       });
       const fromHtml = htmlBody(scraped.rawHtml, scraped.finalUrl);
       const text =

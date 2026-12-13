@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   clearSearchCache,
+  createRequestQueue,
   markdownToText,
   PIPELINE_VERSION,
   scrapeCacheKey,
@@ -321,6 +322,7 @@ describe("deadline abort", () => {
         const timer = setTimeout(() => resolve(new Response("late")), 60_000);
         timer.unref?.();
       });
+    const queue = createRequestQueue();
     const first = searchWeb({
       apiKey: "k",
       query: "hung query alpha",
@@ -328,6 +330,7 @@ describe("deadline abort", () => {
       fetchImpl: hung,
       signal: controller.signal,
       timeoutMs: 30_000,
+      queue,
     });
     const second = searchWeb({
       apiKey: "k",
@@ -336,6 +339,7 @@ describe("deadline abort", () => {
       fetchImpl: hung,
       signal: controller.signal,
       timeoutMs: 30_000,
+      queue,
     });
     setTimeout(() => controller.abort(), 40);
     await expect(first).rejects.toThrow(/deadline/);
@@ -344,6 +348,7 @@ describe("deadline abort", () => {
       apiKey: "k",
       query: "hung query gamma",
       language: "en",
+      queue,
       fetchImpl: async () =>
         new Response(
           JSON.stringify({
@@ -373,6 +378,44 @@ describe("deadline abort", () => {
       );
     const hits = await searchWeb({ apiKey: "k", query: "coast guard markdown credit", language: "en", fetchImpl });
     expect(hits[0]?.snippet).toMatch(/\(AP\)|Associated Press/i);
+  });
+});
+
+describe("provider timeout", () => {
+  it("times out a slow scrape on its own and does not block another request", async () => {
+    clearSearchCache();
+    const queueA = createRequestQueue();
+    const queueB = createRequestQueue();
+    const slow: typeof fetch = () =>
+      new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(new Response("late")), 5_000);
+        timer.unref?.();
+      });
+    const fast: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          success: true,
+          data: [{ url: "https://example.com/a", title: "A", description: "While the other scrape is still hanging" }],
+        }),
+      );
+    const started = Date.now();
+    const hung = scrapeArticle({
+      url: "https://example.com/slow-scrape",
+      apiKey: "k",
+      fetchImpl: slow,
+      timeoutMs: 300,
+      queue: queueA,
+    });
+    const hits = await searchWeb({
+      apiKey: "k",
+      query: "independent query zeta",
+      language: "en",
+      fetchImpl: fast,
+      queue: queueB,
+    });
+    await expect(hung).rejects.toThrow(/provider call timed out/);
+    expect(hits[0]?.snippet).toBe("While the other scrape is still hanging");
+    expect(Date.now() - started).toBeLessThan(1_000);
   });
 });
 

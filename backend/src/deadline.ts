@@ -11,6 +11,45 @@ export function isDeadline(error: unknown): boolean {
   return error instanceof Error && error.message === "The analysis deadline was reached.";
 }
 
+/** A single provider call exceeded its own timer. This is not the analysis deadline. */
+export function providerTimedOut(): Error {
+  const error = new Error("The provider call timed out.");
+  error.name = "ProviderTimeoutError";
+  return error;
+}
+
+export function isProviderTimeout(error: unknown): boolean {
+  return error instanceof Error && error.name === "ProviderTimeoutError";
+}
+
+/**
+ * Reject when the provider timer or the analysis deadline fires.
+ * Callers can fall back from a provider timeout. A deadline still stops the run.
+ */
+export function raceProvider<T>(work: Promise<T>, timeout: AbortSignal, deadline?: AbortSignal): Promise<T> {
+  let rejectRace: (error: Error) => void = () => {};
+  const gate = new Promise<never>((_, reject) => {
+    rejectRace = reject;
+  });
+  const finish = (error: Error) => {
+    void work.then(
+      () => undefined,
+      () => undefined,
+    );
+    rejectRace(error);
+  };
+  const onTimeout = () => finish(providerTimedOut());
+  const onDeadline = () => finish(deadlineReached());
+  if (timeout.aborted) return Promise.reject(providerTimedOut());
+  if (deadline?.aborted) return Promise.reject(deadlineReached());
+  timeout.addEventListener("abort", onTimeout, { once: true });
+  deadline?.addEventListener("abort", onDeadline, { once: true });
+  return Promise.race([work, gate]).finally(() => {
+    timeout.removeEventListener("abort", onTimeout);
+    deadline?.removeEventListener("abort", onDeadline);
+  });
+}
+
 /** Clamp a per-request timeout into the 12–15s band unless the caller asked for less. */
 export function capOutbound(ms?: number): number {
   const cap = LIMITS.outboundTimeoutMs;
