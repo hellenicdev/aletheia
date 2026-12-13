@@ -13,17 +13,16 @@ export function compareClaims(
 export function claimImportance(text: string, title: string | null, index: number): number {
   let score = 0;
   if (/\d/.test(text)) score += 4;
-  if (/(?:%|€|\$|£)|\b(?:million|billion|thousand|εκατομμ\p{L}*|δισ\p{L}*|χιλιάδ\p{L}*)/iu.test(text)) {
+  if (/(?:%|€|\$|£)|(?<![\p{L}\p{N}_])(?:million|billion|thousand|εκατομμ\p{L}*|δισ\p{L}*|χιλιάδ\p{L}*)/iu.test(text)) {
     score += 3;
   }
   if (/\b(?:1[5-9]|20)\d{2}\b/.test(text)) score += 2;
   if (title && tokenOverlap(text, title) >= 0.34) score += 5;
   if (index < 2) score += 2;
-  const names = text.match(/\b[\p{Lu}][\p{L}'’-]{2,}/gu) ?? [];
-  if (names.length >= 1) score += 2;
-  if (/\b(?:because|caused|according to|επειδή|προκάλεσε|σύμφωνα)\b/iu.test(text)) score += 1;
+  if (properNames(text).length >= 1) score += 2;
+  if (/(?<![\p{L}\p{N}_])(?:because|caused|according to|επειδή|προκάλεσε|σύμφωνα)(?![\p{L}\p{N}_])/iu.test(text)) score += 1;
   if (text.trim().length < 45) score -= 2;
-  if (/^["'“”].{0,50}\b(?:says|said|λέει|είπε)\b/iu.test(text.trim())) score -= 2;
+  if (/^["'“”].{0,50}(?<![\p{L}\p{N}_])(?:says|said|λέει|είπε)(?![\p{L}\p{N}_])/iu.test(text.trim())) score -= 2;
   return score;
 }
 
@@ -41,6 +40,19 @@ export function pinHeadlineFirst<T extends { text: string; start: number; import
   if (!headline) return ranked.slice(0, limit);
   const rest = ranked.filter((segment) => segment !== headline);
   return [headline, ...rest].slice(0, limit);
+}
+
+/** Sentence-initial articles are not names. "The" must not outrank a Greek name. */
+const NAME_STOP = new Set(
+  [
+    "the", "this", "that", "these", "those", "and", "but", "for", "with", "from", "when", "what",
+    "του", "της", "τον", "την", "των", "και", "για", "από", "στη", "στην", "στο", "στον", "στους", "στις",
+  ].map((word) => word.toLowerCase()),
+);
+
+function properNames(text: string): string[] {
+  const matches = text.match(/(?<![\p{L}\p{N}_])[\p{Lu}][\p{L}'’-]{2,}(?![\p{L}\p{N}_])/gu) ?? [];
+  return matches.filter((word) => !NAME_STOP.has(word.toLowerCase()));
 }
 
 function headlineSegment<T extends { text: string; start: number }>(

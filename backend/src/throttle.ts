@@ -33,12 +33,13 @@ export function createTokenBucket(capacity = 10, windowMs = 60_000, initial = ca
 }
 
 /**
- * A fresh isolate starts with two tokens, then refills at about 10/minute.
- * That stops a new request from firing its whole search budget at once.
- * The bucket does not survive across isolates. A shared limit would need a
- * Durable Object or KV binding, which this worker does not add.
+ * A fresh isolate may spend one minute of calls at once (10), then refills at
+ * about 10 a minute. Starting with only two tokens made a scrape plus the
+ * search budget miss the 60s deadline. The bucket does not survive across
+ * isolates. A shared limit would need a Durable Object or KV binding, which
+ * this worker does not add.
  */
-export const outboundBudget = createTokenBucket(10, 60_000, 2);
+export const outboundBudget = createTokenBucket(10, 60_000, 10);
 
 export function resetOutboundBudget(now = Date.now()): void {
   outboundBudget.reset(now);

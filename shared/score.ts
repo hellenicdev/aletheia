@@ -65,6 +65,11 @@ export interface ScoreSegment {
    * as Unverifiable and left out of the score.
    */
   countsTowardScore?: boolean;
+  /**
+   * True or Misleading kept from model knowledge, with no cited source.
+   * Shown on the claim, and left out of the score.
+   */
+  modelKnowledge?: boolean;
 }
 
 export interface ScoreOptions {
@@ -127,6 +132,7 @@ export function coverageOf(segments: ScoreSegment[]): { verified: number; covere
   let covered = 0;
   let total = 0;
   for (const segment of segments) {
+    if (segment.modelKnowledge) continue;
     if (segment.inCoverage === false) continue;
     if (
       segment.label !== "True" &&
@@ -182,17 +188,21 @@ export function aggregateScore(
     };
   }
 
-  const countsInScore = (segment: ScoreSegment) => segment.countsTowardScore !== false;
+  const countsInScore = (segment: ScoreSegment) =>
+    segment.countsTowardScore !== false && segment.modelKnowledge !== true;
   const inPool = (segment: ScoreSegment) => segment.inCoverage !== false && countsInScore(segment);
   const decided = segments.filter(
     (segment): segment is ScoreSegment & { label: keyof typeof FACT_POINTS } =>
       (segment.label === "True" ||
         segment.label === "False" ||
         segment.label === "Misleading") &&
+      segment.hasValidSource &&
       inPool(segment),
   );
-  const checkable = segments.filter((segment) =>
-    ["True", "False", "Misleading", "Unverifiable"].includes(segment.label),
+  const checkable = segments.filter(
+    (segment) =>
+      segment.modelKnowledge !== true &&
+      ["True", "False", "Misleading", "Unverifiable"].includes(segment.label),
   );
   const coveragePool = checkable.filter((segment) => inPool(segment));
   const outsideSearch = checkable.filter(
@@ -248,10 +258,13 @@ export function aggregateScore(
   const satireCap = options.confidentSatire ? CONFIDENT_SATIRE_CAP : SATIRE_CAP;
   const opinionPiece =
     !nothingScored && (options.outlet === "opinion" || isMostlyOpinion(counts));
+  const modelKnowledgeCount = segments.filter((segment) => segment.modelKnowledge).length;
   const factualBasis: ScoreResult["factualBasis"] = nothingScored
     ? "uncertain"
     : checkable.length === 0
-      ? "commentary"
+      ? modelKnowledgeCount > 0
+        ? "uncertain"
+        : "commentary"
       : coverage < 0.6 || decided.length === 0
         ? "uncertain"
         : "measured";
@@ -267,7 +280,7 @@ export function aggregateScore(
   let falseCount = 0;
   let misleadingCount = 0;
   for (const segment of segments) {
-    if (!countsInScore(segment)) continue;
+    if (!countsInScore(segment) || !segment.hasValidSource) continue;
     if (segment.label === "False") falseCount += 1;
     if (segment.label === "Misleading") misleadingCount += 1;
   }
@@ -322,6 +335,7 @@ export function aggregateScore(
       degraded: options.degraded === true,
       claimsVerified: options.claimsTotal !== undefined ? (options.claimsVerified ?? 0) : tally.verified,
       claimsTotal: options.claimsTotal !== undefined ? options.claimsTotal : tally.total,
+      modelKnowledge: modelKnowledgeCount,
     },
     options.uiLanguage,
   );
@@ -338,6 +352,13 @@ export function aggregateScore(
   };
 }
 
+/**
+ * Opinion passages must be a strict majority of the passages that are checkable,
+ * unverifiable, opinion, or rhetorical. Personal accounts are not in that set.
+ * One threshold: more than half. A news story that quotes a few evaluations does not qualify.
+ */
+const OPINION_MAJORITY = 0.5;
+
 function isMostlyOpinion(counts: Record<Label, number>): boolean {
   const considered =
     counts.True +
@@ -346,7 +367,7 @@ function isMostlyOpinion(counts: Record<Label, number>): boolean {
     counts.Unverifiable +
     counts.Opinion +
     counts.Rhetorical;
-  return considered > 0 && counts.Opinion >= 3 && counts.Opinion / considered >= 0.2;
+  return considered > 0 && counts.Opinion / considered > OPINION_MAJORITY;
 }
 
 function buildVerdict(
@@ -364,6 +385,7 @@ function buildVerdict(
     degraded: boolean;
     claimsVerified: number;
     claimsTotal: number;
+    modelKnowledge: number;
   },
   lang: UiLanguage,
 ): string {
@@ -381,6 +403,7 @@ function buildVerdict(
     degraded,
     claimsVerified,
     claimsTotal,
+    modelKnowledge,
   } = input;
   const checked = poolCounts.True + poolCounts.False + poolCounts.Misleading;
   const checkable = checked + poolCounts.Unverifiable;
@@ -502,6 +525,16 @@ function buildVerdict(
       lang === "el"
         ? "Η ζωντανή αναζήτηση δεν ήταν διαθέσιμη, οπότε οι πραγματολογικές ετικέτες στηρίζονται μόνο στη γνώση του μοντέλου και δεν θεωρούνται επαληθευμένες."
         : "Live web search was unavailable, so factual labels are model-knowledge-only and are not treated as verified.",
+    );
+  } else if (modelKnowledge > 0) {
+    parts.push(
+      lang === "el"
+        ? modelKnowledge === 1
+          ? "1 ισχυρισμός έχει ετικέτα μόνο από τη γνώση του μοντέλου και δεν μετρά στον βαθμό."
+          : `${modelKnowledge} ισχυρισμοί έχουν ετικέτα μόνο από τη γνώση του μοντέλου και δεν μετρούν στον βαθμό.`
+        : modelKnowledge === 1
+          ? "1 claim is labelled from model knowledge and is not included in the score."
+          : `${modelKnowledge} claims are labelled from model knowledge and are not included in the score.`,
     );
   }
   return parts.join(" ");

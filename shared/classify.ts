@@ -1,14 +1,17 @@
 import type { ClaimType } from "./labels";
 
 const FACTUAL =
-  /\b(?:located|completed|voted|according|percent|million|billion|capital|rescued|killed|issued|announced)\b|\b(?:ψήφισ|ανακοίνωσ|σκοτώ|διασώ)\p{L}*/iu;
+  /(?<![\p{L}\p{N}_])(?:located|completed|voted|according|percent|million|billion|capital|rescued|killed|issued|announced)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:ψήφισ|ανακοίνωσ|σκοτώ|διασώ)\p{L}*/iu;
 const FACTUAL_FIGURE = /\b(?:1[89]|20)\d{2}\b|\d+(?:[.,]\d+)?\s*(?:%|€|\$|£)/;
 const DATE_FILLER =
-  /\b(?:check|look at|mark) the calendar\b|\bit is (?:now |already )?(?:19|20)\d{2}\b|\bthe year is (?:19|20)\d{2}\b|\bas of (?:19|20)\d{2}\b|ημερολόγι\p{L}*|είναι(?:\s+\p{L}+){0,2}\s+(?:το\s+)?(?:19|20)\d{2}/iu;
+  /(?<![\p{L}\p{N}_])(?:check|look at|mark) the calendar(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])it is (?:now |already )?(?:19|20)\d{2}(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])the year is (?:19|20)\d{2}(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])as of (?:19|20)\d{2}(?![\p{L}\p{N}_])|ημερολόγι\p{L}*|είναι(?:\s+\p{L}+){0,2}\s+(?:το\s+)?(?:19|20)\d{2}/iu;
 const RHETORICAL =
-  /\bwithout (?:a )?doubt\b|\bundoubtedly\b|\bbreathtaking\b|\bmost\b.{0,80}\bever\b|\b(?:fuck(?:ing)?|shit(?:ty)?|bastards?|pricks?|snivel(?:ing|ling)?|assholes?)\b|\bχωρίς αμφιβολία\b|\bαναμφίβολα\b|\bσυγκλονιστικ|\b(?:γαμ\p{L}*|σκατ\p{L}*|μαλακ\p{L}*)/iu;
+  /(?<![\p{L}\p{N}_])without (?:a )?doubt(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])undoubtedly(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])breathtaking(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:fuck(?:ing)?|shit(?:ty)?|bastards?|pricks?|snivel(?:ing|ling)?|assholes?)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])χωρίς αμφιβολία(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])αναμφίβολα(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])συγκλονιστικ|(?<![\p{L}\p{N}_])(?:γαμ\p{L}*|σκατ\p{L}*|μαλακ\p{L}*)/iu;
 const OPINION =
-  /\b(?:i think|i believe|in my (?:view|opinion)|we should|they should|it seems to me|willingness to|ought to|deserves?|failure of|debilitating|it(?:'s| is) time to|the right thing|dump(?:ed|ing)? a|at a time of weakness)\b|\b(?:νομίζω|πιστεύω|θεωρώ|οφείλ\p{L}*)\b|κατά τη γνώμη|θα έπρεπε|είναι καιρός/iu;
+  /(?<![\p{L}\p{N}_])(?:i think|i believe|in my (?:view|opinion)|we should|they should|it seems to me|willingness to|ought to|deserves?|debilitating|it(?:'s| is) time to|the right thing|dump(?:ed|ing)? a|at a time of weakness)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:νομίζω|πιστεύω|θεωρώ|οφείλ\p{L}*)(?![\p{L}\p{N}_])|κατά τη γνώμη|θα έπρεπε|είναι καιρός/iu;
+/** First-person judgement. Broad cues such as "failure of" or "deserves" do not override the model. */
+const OPINION_PRECISE =
+  /(?<![\p{L}\p{N}_])(?:i think|i believe|in my (?:view|opinion)|we should|they should|it seems to me|ought to|it(?:'s| is) time to)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:νομίζω|πιστεύω|θεωρώ)(?![\p{L}\p{N}_])|κατά τη γνώμη|θα έπρεπε|είναι καιρός/iu;
 
 /**
  * Used only when the model did not classify a sentence. Factual anchors win
@@ -25,7 +28,15 @@ export function isAttributedClaim(text: string): boolean {
   return Boolean(quoted && quoted[1].length >= value.length * 0.45);
 }
 
-const AGE_ANECDOTE = /\b\d{1,2}[-\s]?year[-\s]?old\b|\b\d{1,2}\s*(?:ετών|χρονών)\b/iu;
+const AGE_ANECDOTE =
+  /(?<![\p{L}\p{N}_])\d{1,2}[-\s]?year[-\s]?old(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])\d{1,2}\s*(?:ετών|χρονών)(?![\p{L}\p{N}_])|\d{1,2}χρον/iu;
+const PUBLIC_EVENT =
+  /(?<![\p{L}\p{N}_])(?:shot dead|was killed|were killed|found dead|died|convicted|sentenced to|found guilty|pleaded guilty|nobel)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:police|court|prosecutor)(?![\p{L}\p{N}_]).{0,70}(?<![\p{L}\p{N}_])(?:said|announced|arrested|charged|shot|killed)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:shot|killed|arrested|charged|announced)(?![\p{L}\p{N}_]).{0,70}(?<![\p{L}\p{N}_])(?:police|court|prosecutor)(?![\p{L}\p{N}_])|νόμπελ|βραβείο|σκοτώθηκ|πυροβολήθηκε|πέθανε|δολοφονήθηκ|καταδίκ|φυλακίστ|αστυνομ\p{L}*.{0,70}(?:ανακοίνωσ|συνέλαβ|πυροβόλ)|(?:ανακοίνωσ|συνέλαβ|πυροβόλ)\p{L}*.{0,50}αστυνομ/iu;
+
+/** An award, a conviction, a death, or an institutional action stays checkable at any age. */
+export function isPublicEvent(text: string): boolean {
+  return PUBLIC_EVENT.test(text);
+}
 const AGE_AT = /\bat\s+\d{1,2}\b(?!\s*(?:%|percent|per cent))/i;
 const AGE_PRONOUN = /\b(?:she|he|they|her|his|hers)\b/i;
 const AGE_RANGE = /\b(?:she|he)\b[^.]{0,80}\bage range\b|\bage range\b[^.]{0,80}\b(?:she|he)\b/i;
@@ -33,14 +44,14 @@ const PRIVATE_NARRATIVE =
   /\b[\p{Lu}][\p{L}'’-]{2,}'s\s+(?:school|home|family|flat|house|mum|dad|mother|father)\b/u;
 const WHO_EXPERIENCE = /\bwho (?:has |had |have )?(?:been |started |used |smoked |vaped |quit )/i;
 const FIRST_PERSON =
-  /\b(?:i|i've|i’ve|i'm|i’m|i am|i was|i had|i have|i'd|i’d|my|we|we've|we're|our|εγώ|μου|έχω|είμαι|ήμουν)\b/iu;
+  /(?<![\p{L}\p{N}_])(?:i|i've|i’ve|i'm|i’m|i am|i was|i had|i have|i'd|i’d|my|we|we've|we're|our|εγώ|μου|έχω|είμαι|ήμουν)(?![\p{L}\p{N}_])/iu;
 const INDIVIDUAL_FIRST =
-  /\b(?:i|i've|i’ve|i'm|i’m|i am|i was|i had|i have|i'd|i’d|my|εγώ|μου|έχω|είμαι|ήμουν)\b/iu;
+  /(?<![\p{L}\p{N}_])(?:i|i've|i’ve|i'm|i’m|i am|i was|i had|i have|i'd|i’d|my|εγώ|μου|έχω|είμαι|ήμουν)(?![\p{L}\p{N}_])/iu;
 const PRIVATE_ROLE =
-  /\b(?:teacher|student|pupil|nurse|mother|father|mum|dad|resident|smoker|vaper|woman|man|girl|boy|teenager|pensioner|δάσκαλος|μαθητ\p{L}*|μητέρα|πατέρας)\b/iu;
+  /(?<![\p{L}\p{N}_])(?:teacher|student|pupil|nurse|mother|father|mum|dad|resident|smoker|vaper|woman|man|girl|boy|teenager|pensioner|δάσκαλος|μαθητ\p{L}*|μητέρα|πατέρας)(?![\p{L}\p{N}_])/iu;
 
 const PUBLIC_ROLE =
-  /\b(?:chief|administrator|spokesperson|spokesman|spokeswoman|minister|secretary|professor|archaeologist|scientists?|experts?|officials?|directors?|agenc(?:y|ies)|mayor|governor|president|senator|commissioner|regulator|researcher|historian|EPA)\b|υπουργ\p{L}*|αρχαιολόγ\p{L}*|εκπρόσωπ\p{L}*|καθηγητ\p{L}*|ερευνητ\p{L}*|δήμαρχ\p{L}*/iu;
+  /(?<![\p{L}\p{N}_])(?:chief|administrator|spokesperson|spokesman|spokeswoman|minister|secretary|professor|archaeologist|scientists?|experts?|officials?|directors?|agenc(?:y|ies)|mayor|governor|president|senator|commissioner|regulator|researcher|historian|EPA)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:υπουργ\p{L}*|αρχαιολόγ\p{L}*|εκπρόσωπ\p{L}*|καθηγητ\p{L}*|ερευνητ\p{L}*|δήμαρχ\p{L}*)/iu;
 
 /** Officials, experts, and spokespeople stay checkable. Personal is only a private individual. */
 function isPublicRole(text: string): boolean {
@@ -53,7 +64,7 @@ function isPublicRole(text: string): boolean {
  */
 export function isPersonalAccount(text: string): boolean {
   const value = text.replace(/\s+/g, " ").trim();
-  if (isPublicRole(value)) return false;
+  if (isPublicEvent(value) || isPublicRole(value)) return false;
   if (AGE_ANECDOTE.test(value)) return true;
   if (AGE_AT.test(value) && AGE_PRONOUN.test(value)) return true;
   if (AGE_RANGE.test(value)) return true;
@@ -83,7 +94,7 @@ export function isDateFiller(text: string): boolean {
   const stripped = value
     .replace(DATE_FILLER, " ")
     .replace(/\b(?:19|20)\d{2}\b/g, " ")
-    .replace(/\b(?:it|is|the|and|but|now|already|year|today|check|calendar|look|at|date|time|είναι|το|και|αλλά|ήδη|έτος|σήμερα|ημερολόγιο)\b/giu, " ");
+    .replace(/(?<![\p{L}\p{N}_])(?:it|is|the|and|but|now|already|year|today|check|calendar|look|at|date|time|είναι|το|και|αλλά|ήδη|έτος|σήμερα|ημερολόγιο)(?![\p{L}\p{N}_])/giu, " ");
   const words = stripped
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
@@ -109,15 +120,46 @@ export function inferClaimType(text: string): ClaimType {
   return "checkable_factual";
 }
 
-/** Keep a local opinion or insult label when the model treated it as a fact. */
-export function reconcileClaimType(text: string, model: ClaimType): ClaimType {
-  if (isDateFiller(text)) return "rhetorical";
-  if (isPersonalAccount(text)) return "personal";
-  if (isPublicRole(text) && model === "personal") return "checkable_factual";
-  if (isAttributedClaim(text) && model === "opinion") return "checkable_factual";
+export interface ClaimTypeDisagreement {
+  model: ClaimType;
+  local: ClaimType;
+  kept: ClaimType;
+}
+
+/**
+ * The model's label wins. A local regex overrides it only when the pattern is
+ * precise: a calendar aside, a private anecdote, a first-person judgement, or
+ * an insult. Awards, convictions, deaths, and institutional actions stay
+ * checkable even when the sentence names an age.
+ */
+export function reconcileClaimType(
+  text: string,
+  model: ClaimType,
+  onDisagreement?: (info: ClaimTypeDisagreement) => void,
+): ClaimType {
   const local = inferClaimType(text);
-  if (local === "rhetorical" || local === "opinion") return local;
-  if (local === "mixed" && model === "checkable_factual") return "mixed";
+  const kept = reconciled(text, model);
+  if (local !== model) onDisagreement?.({ model, local, kept });
+  return kept;
+}
+
+function reconciled(text: string, model: ClaimType): ClaimType {
+  const value = text.replace(/\s+/g, " ").trim();
+  if (isDateFiller(value)) return "rhetorical";
+  if (isPublicEvent(value)) {
+    if (OPINION_PRECISE.test(value) && !isAttributedClaim(value)) {
+      return FACTUAL.test(value) || FACTUAL_FIGURE.test(value) ? "mixed" : "opinion";
+    }
+    if (model === "personal") return "checkable_factual";
+    return model;
+  }
+  if (isPersonalAccount(value)) return "personal";
+  if (isPublicRole(value) && model === "personal") return "checkable_factual";
+  if (isAttributedClaim(value) && model === "opinion") return "checkable_factual";
+  if (RHETORICAL.test(value) && !isAttributedClaim(value) && model === "checkable_factual") return "rhetorical";
+  if (OPINION_PRECISE.test(value) && !isAttributedClaim(value) && model === "checkable_factual") {
+    return FACTUAL.test(value) || FACTUAL_FIGURE.test(value) ? "mixed" : "opinion";
+  }
   return model;
 }
 
@@ -125,7 +167,7 @@ const OPINION_PATH =
   /\/(?:opinions?|commentisfree|comments?|columns|columnists|op-eds?|oped|apopseis|apopsi|gnomes|gnomi|sxolio|sxolia|dimosio-vima|arthrografia|απόψεις|αποψεις|άποψη|αποψη|γνώμες|γνωμες|σχόλιο|σχολιο)(?:\/|$)/iu;
 
 const OPINION_KICKER =
-  /(?:^|[\n|:—–])\s*(?:opinions?|commentisfree|columns|columnists|op-eds?|oped|apopseis|gnomes|απόψεις|αποψεις|άποψη|αποψη|γνώμες|γνωμες|σχόλιο|σχολιο|δημόσιο\s+βήμα|δημοσιο\s+βημα|αρθρογραφία|αρθρογραφια|γράφει\s+(?:ο|η)|γραφει\s+(?:ο|η))(?=$|[\n|:—–.,\s])/iu;
+  /(?:^|[\n|:—–])\s*(?:opinions?|commentisfree|columns|columnists|op-eds?|oped|apopseis|gnomes|απόψεις|αποψεις|άποψη|αποψη|γνώμες|γνωμες|σχόλιο|σχολιο|δημόσιο\s+βήμα|δημοσιο\s+βημα|αρθρογραφία|αρθρογραφια)(?=$|[\n|:—–.,\s])/iu;
 
 /** URL path or a section kicker, in English or Greek. A mention of "opinion" mid-sentence does not count. */
 export function looksLikeOpinionSection(url: string | null, title: string | null, text: string): boolean {
@@ -143,7 +185,7 @@ export function looksLikeOpinionSection(url: string | null, title: string | null
 }
 
 const OPINION_SECTION =
-  /αποψεις|αποψη|σχολιο|γνωμες|δημοσιο\s*βημα|αρθρογραφια|\bopinions?\b|\bapopseis\b|\bgnomes?\b|\bcommentisfree\b|\bcolumns?\b/;
+  /αποψεις|αποψη|σχολιο|γνωμες|δημοσιο\s*βημα|αρθρογραφια|(?<![\p{L}\p{N}_])(?:opinions?|apopseis|gnomes?|commentisfree|columns?)(?![\p{L}\p{N}_])/u;
 
 function withoutMarks(value: string): string {
   return value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();

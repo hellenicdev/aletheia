@@ -354,6 +354,34 @@ describe("fetchArticle", () => {
     );
     expect(timed.via).toBe("direct");
     expect(timed.byline).toBe("The Onion Staff");
+
+    clearSearchCache();
+    const started = Date.now();
+    const slow: typeof fetch = async (input) => {
+      if (String(input).includes("api.firecrawl.dev")) {
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        return new Response("late", { status: 200 });
+      }
+      return new Response(fixture("onion-monarch.html"), { status: 200, headers: { "content-type": "text/html" } });
+    };
+    const hung = await fetchArticle(
+      "https://theonion.com/epa-to-monarch-butterflies-count-your-fucking-days/",
+      slow,
+      "fc-key",
+      undefined,
+      undefined,
+      undefined,
+      "en",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      300,
+    );
+    expect(hung.via).toBe("direct");
+    expect(hung.byline).toBe("The Onion Staff");
+    expect(Date.now() - started).toBeLessThan(900);
   });
 
   it("asks the reader to paste the text when both reads fail", async () => {

@@ -68,13 +68,14 @@ import {
   trackFetch,
   type SubrequestBudget,
 } from "./budget";
-import { deadlineReached, isDeadline, raceAbort } from "./deadline";
+import { deadlineReached, isDeadline, isProviderTimeout, raceAbort } from "./deadline";
 import {
   cacheCountsAsSubrequest,
   createProviderGate,
   peekQuery,
   readCachedQuery,
   readVerification,
+  createRequestQueue,
   searchWeb,
   verificationCacheKey,
   writeCachedQuery,
@@ -135,6 +136,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
   const searchKey = deps.env.FIRECRAWL_API_KEY?.trim() ?? "";
   const tavilyKey = deps.env.TAVILY_API_KEY?.trim() ?? "";
   const tavilyGate = createTavilyGate();
+  const firecrawlQueue = createRequestQueue();
   const deadline = Date.now() + (deps.budgetMs ?? LIMITS.analysisDeadlineMs);
   const owned = new AbortController();
   const abortOwned = () => owned.abort();
@@ -166,6 +168,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
     tavilyKey,
     tavilyGate,
     deps.spendTavily,
+    firecrawlQueue,
   );
   stage("ingest", "done");
   deps.onPreview?.({
@@ -358,6 +361,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
               tavilyGate,
               deadline: Math.min(deadline, evidenceDeadline),
               spend: deps.spendTavily,
+              queue: firecrawlQueue,
             });
             if (found.provider === "tavily") foundProvider = "tavily";
             else if (foundProvider !== "tavily") foundProvider = "firecrawl";
@@ -679,6 +683,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
     inCoverage: segment.label !== "Not checked" && !overBudget.has(segment.id) && !creditSkipped.has(segment.id),
     countsAsGap: overBudget.has(segment.id) || creditSkipped.has(segment.id),
     countsTowardScore: segment.label !== "Not checked" && !cutShort.has(segment.id),
+    modelKnowledge: segment.evidenceMode === "model-knowledge-only" && (segment.label === "True" || segment.label === "Misleading"),
   }));
   const coverage = coverageOf(scoredSegments);
   const claimsVerified = coverage.verified;
@@ -792,6 +797,7 @@ export async function checkRemainingClaims(
   const searchKey = deps.env.FIRECRAWL_API_KEY?.trim() ?? "";
   const tavilyKey = deps.env.TAVILY_API_KEY?.trim() ?? "";
   const tavilyGate = createTavilyGate();
+  const firecrawlQueue = createRequestQueue();
   const deadline = Date.now() + (deps.budgetMs ?? LIMITS.analysisDeadlineMs);
   const owned = new AbortController();
   const abortOwned = () => owned.abort();
@@ -889,6 +895,7 @@ export async function checkRemainingClaims(
           tavilyGate,
           deadline: Math.min(deadline, evidenceDeadline),
           spend: deps.spendTavily,
+          queue: firecrawlQueue,
         });
         if (found.provider === "tavily") searchProvider = "tavily";
         else if (searchProvider !== "tavily") searchProvider = "firecrawl";
@@ -1031,6 +1038,9 @@ export async function checkRemainingClaims(
       inCoverage: segment.label !== "Not checked",
       countsAsGap: segment.label === "Not checked",
       countsTowardScore: segment.label !== "Not checked",
+      modelKnowledge:
+        segment.evidenceMode === "model-knowledge-only" &&
+        (segment.label === "True" || segment.label === "Misleading"),
     }));
     const coverage = coverageOf(scored);
     const provisional = isProvisionalScore({
@@ -1096,6 +1106,7 @@ async function ingest(
   tavilyKey?: string,
   tavilyGate?: ReturnType<typeof createTavilyGate>,
   spend?: TavilySpend,
+  queue?: ReturnType<typeof createRequestQueue>,
 ) {
   const hasText = typeof input.text === "string" && input.text.trim().length > 0;
   const hasUrl = typeof input.url === "string" && input.url.trim().length > 0;
@@ -1123,6 +1134,7 @@ async function ingest(
       tavilyKey,
       tavilyGate,
       spend,
+      queue,
     );
     let hostname: string | null = null;
     try {
@@ -1272,7 +1284,15 @@ async function segmentArticle(options: {
     }
   }
   for (const draft of drafts) {
-    draft.claimType = reconcileClaimType(draft.text, draft.claimType);
+    const model = draft.claimType;
+    draft.claimType = reconcileClaimType(draft.text, model, (info) => {
+      logEvent("claim_type_disagreement", {
+        model: info.model,
+        local: info.local,
+        kept: info.kept,
+        chars: draft.text.length,
+      });
+    });
   }
   return { segments: drafts, detectedLanguage: detected, truncated, genre, ignoredLines: filtered.ignored };
 }
@@ -1746,6 +1766,7 @@ function providerOutage(error: unknown): SearchOutageReason | null {
 
 function tavilyCanCover(error: unknown): boolean {
   if (isBudgetExhausted(error) || isDeadline(error)) return false;
+  if (isProviderTimeout(error)) return true;
   const message = error instanceof Error ? error.message : "";
   if (/timed out|timeout/i.test(message)) return true;
   return providerOutage(error) !== null;
@@ -1768,6 +1789,7 @@ async function retrieveHits(options: {
   tavilyGate: ReturnType<typeof createTavilyGate>;
   deadline: number;
   spend?: TavilySpend;
+  queue?: ReturnType<typeof createRequestQueue>;
 }): Promise<{ hits: EvidenceItem[]; provider: "firecrawl" | "tavily" }> {
   let firecrawlError: unknown = null;
   if (options.firecrawlKey && !options.firecrawlGate.block) {
@@ -1784,6 +1806,7 @@ async function retrieveHits(options: {
           signal: options.signal,
           charge: options.charge,
           gate: options.firecrawlGate,
+          queue: options.queue,
         }),
         options.timeoutMs + 750,
         "search timed out",

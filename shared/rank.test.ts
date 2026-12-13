@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compareClaims, pinHeadlineFirst } from "./rank";
+import { claimImportance, compareClaims, pinHeadlineFirst } from "./rank";
 
 describe("compareClaims", () => {
   it("sorts by importance, then position, then text", () => {
@@ -27,5 +27,20 @@ describe("compareClaims", () => {
     const pinned = pinHeadlineFirst([headline, ...later], headline.text, 12);
     expect(pinned).toHaveLength(12);
     expect(pinned[0]?.text).toBe(headline.text);
+  });
+});
+
+describe("claimImportance", () => {
+  it("scores Greek names and amounts, and does not treat The as a name", () => {
+    const englishName = claimImportance("Mitsotakis met Erdogan in Ankara.", null, 5);
+    const greekName = claimImportance("Ο Μητσοτάκης συναντήθηκε με τον Ερντογάν στην Άγκυρα.", null, 5);
+    const theOnly = claimImportance("The council met on Monday in the capital.", null, 5);
+    const plain = claimImportance("A council met on Monday in the capital.", null, 5);
+    expect(greekName).toBeGreaterThanOrEqual(englishName - 2);
+    expect(greekName).toBeGreaterThan(theOnly);
+    expect(theOnly).toBe(plain);
+    const englishAmount = claimImportance("The fine was 12 million euros.", null, 5);
+    const greekAmount = claimImportance("Το πρόστιμο ήταν 12 εκατομμύρια ευρώ.", null, 5);
+    expect(greekAmount).toBeGreaterThanOrEqual(englishAmount);
   });
 });

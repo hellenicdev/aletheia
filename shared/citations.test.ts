@@ -489,6 +489,42 @@ describe("wire reprints and entity match", () => {
     expect(samePlant.sources).toHaveLength(1);
   });
 
+  it("never labels False from model memory when nothing was cited", () => {
+    const english = "Mitsotakis met Erdogan in Ankara last week.";
+    const greek = "Ο Μητσοτάκης συναντήθηκε με τον Ερντογάν στην Άγκυρα την περασμένη εβδομάδα.";
+    const rumour = "The harbour vaccine deposits secret light codes that depopulate the marina.";
+    for (const claimText of [english, greek, rumour]) {
+      const applied = applyEvidence({
+        label: "False",
+        confidence: 0.92,
+        explanation: "Training data says this meeting did not happen.",
+        claimText,
+        sourceUrls: [],
+        evidence: [],
+        searchEnabled: true,
+        allowModelKnowledge: true,
+        uiLanguage: claimText === greek ? "el" : "en",
+      });
+      expect(applied.label).toBe("Unverifiable");
+      expect(applied.sources).toEqual([]);
+      expect(applied.evidenceMode).not.toBe("model-knowledge-only");
+      expect(applied.explanation.toLowerCase()).toMatch(/false|ψευδ/);
+    }
+
+    const searchOff = applyEvidence({
+      label: "False",
+      confidence: 0.8,
+      explanation: "The meeting did not happen.",
+      claimText: english,
+      sourceUrls: [],
+      evidence: [],
+      searchEnabled: false,
+      uiLanguage: "en",
+    });
+    expect(searchOff.label).toBe("Unverifiable");
+    expect(searchOff.explanation.toLowerCase()).toContain("false");
+  });
+
   it("keeps a stable fact from model knowledge when search returns nothing", () => {
     const stable = applyEvidence({
       label: "True",

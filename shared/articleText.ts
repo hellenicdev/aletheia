@@ -1,11 +1,50 @@
-const MENU =
-  /^(enable accessibility|see all newsletters|sign in|log in|subscribe|menu|home|world|politics|business|sport|opinion|culture|lifestyle|skip to|share|follow us|related|popular|most read|cookie|accept all|reject all|manage cookies|privacy preference|newsletter|get the onion newsletter)\b/i;
+/**
+ * Nav and consent chrome, in English and Greek. A line is dropped only when it is
+ * short and made entirely of these words: no sentence punctuation, no digits, and
+ * no name that is not itself a menu word. "Home Secretary" and "Share prices fell 12%"
+ * stay. "Αρχική" and "Accept all" do not.
+ */
+const CHROME_WORDS = new Set(
+  [
+    "enable", "accessibility", "see", "all", "newsletters", "newsletter", "sign", "log",
+    "subscribe", "menu", "home", "world", "politics", "business", "sport", "opinion",
+    "culture", "lifestyle", "skip", "share", "follow", "us", "related", "popular", "most",
+    "read", "cookie", "cookies", "accept", "reject", "manage", "privacy", "preference",
+    "preferences", "onion", "consent", "essential",
+    "αρχικη", "ειδησεις", "κοσμος", "πολιτικη", "οικονομια", "επιχειρησεις", "αθλητικα",
+    "πολιτισμος", "αποψη", "αποψεις", "συνδεση", "εισοδος", "εγγραφη", "μενου",
+    "κοινοποιηση", "ακολουθηστε", "σχετικα", "δημοφιλη", "περισσοτερα", "αποδοχη", "ολων",
+    "απορριψη", "διαχειριση", "απορρητου", "ενημερωτικο", "δελτιο", "επικοινωνια",
+    "αναζητηση", "σελιδα",
+  ].map((word) => foldChrome(word)),
+);
 
-const COOKIE =
-  /\b(cookies?|accept all|manage preferences|privacy preferences?|enable accessibility|see all newsletters|subscribe to (?:our|the) (?:newsletter|alerts|emails)|newsletters?|we use cookies|consent manager|privacy policy|by continuing to use this site|google tag manager|essential cookies|personalization engine|email alerts|manage consent|sign up for)\b/i;
+const CHROME_GLUE = new Set(
+  ["the", "to", "our", "your", "of", "and", "or", "for", "in", "on", "a", "an", "get", "us", "ο", "η", "το", "οι", "τα", "του", "της", "των", "και", "για", "σε", "στη", "στην", "στο", "τον", "την", "μας", "σας"].map(
+    (word) => foldChrome(word),
+  ),
+);
+
+function foldChrome(value: string): string {
+  return value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+}
+
+/** A nav row or a consent button, not a sentence that merely starts with a menu word. */
+export function isChromeLine(text: string): boolean {
+  const value = text.replace(/\s+/g, " ").trim();
+  if (!value || value.length > 80) return false;
+  if (/[.!?…;]/.test(value)) return false;
+  if (/\d/.test(value)) return false;
+  const words = value.split(/\s+/);
+  if (words.length > 8) return false;
+  const folded = words.map((word) => foldChrome(word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")));
+  if (folded.some((word) => word.length === 0)) return false;
+  if (!folded.every((word) => CHROME_WORDS.has(word) || CHROME_GLUE.has(word))) return false;
+  return folded.some((word) => CHROME_WORDS.has(word));
+}
 
 const MENU_BLOB =
-  /\b(?:Εκδόσεις|Reimagine Tourism|Our personalization engine|Get email alerts|Popular articles|Google Tag Manager|Essential cookies)\b/i;
+  /(?<![\p{L}\p{N}_])(?:Εκδόσεις|Reimagine Tourism|Our personalization engine|Get email alerts|Popular articles|Google Tag Manager|Essential cookies)(?![\p{L}\p{N}_])/iu;
 
 const REFERENCE_HEADING =
   /^(?:references|sources|popular articles|related articles|related stories|related posts|you may also like|you might also like|read more|also read|more stories|more from|trending|end of article|about the author|σχετικά άρθρα|σχετικά θέματα|διαβάστε επίσης|διαβάστε περισσότερα|δείτε επίσης|περισσότερα άρθρα)$/iu;
@@ -115,9 +154,8 @@ export function isSkippableFragment(text: string): boolean {
   if (isPromoLine(value)) return true;
   if (isLinkTitle(value)) return true;
   if (value.length < 25) return true;
-  if (MENU.test(value)) return true;
+  if (isChromeLine(value)) return true;
   if (isDateline(value) || isPhotoCredit(value)) return true;
-  if (COOKIE.test(value) && value.length < 700) return true;
   if (/^https?:\/\//i.test(value)) return true;
   return false;
 }
@@ -277,7 +315,7 @@ function isLinkTitle(text: string): boolean {
   if (!/[–—|:]/.test(value)) return false;
   if (/,/.test(value)) return false;
   if (/[.!?]/.test(value.slice(0, -1))) return false;
-  if (/\b(was|were|is|are|said|says|voted|will|have|has|had|ανακοίνωσε|είπε|δήλωσε)\b/iu.test(value)) {
+  if (/(?<![\p{L}\p{N}_])(?:was|were|is|are|said|says|voted|will|have|has|had|ανακοίνωσε|είπε|δήλωσε)(?![\p{L}\p{N}_])/iu.test(value)) {
     return false;
   }
   return value.split(/\s+/).length <= 10;
@@ -288,10 +326,9 @@ function looksLikeBoilerplate(line: string): boolean {
   if (!text) return false;
   if (SECTION_LABEL.test(text)) return false;
   if (isLinkTitle(text)) return true;
-  if (MENU.test(text)) return true;
+  if (isChromeLine(text)) return true;
   if (isDateline(text) || isPhotoCredit(text)) return true;
   if (text.length < 25) return true;
-  if (COOKIE.test(text) && text.length < 700 && text.search(COOKIE) < 40) return true;
   if (MENU_BLOB.test(text) && text.length < 700 && text.search(MENU_BLOB) < 40) return true;
   if (/^https?:\/\//i.test(text)) return true;
   if (/\.(png|jpe?g|webp|gif|svg)(\?|\s|$)/i.test(text) && text.length < 160) return true;
@@ -337,7 +374,7 @@ function isLooseHeadline(text: string): boolean {
   if (!value || value.length > 140 || /[.!?…]/.test(value) || /,/.test(value)) return false;
   const words = value.split(/\s+/);
   if (words.length < 2 || words.length > 14) return false;
-  return !/\b(was|were|is|are|said|says|will|have|has|had|είπε|δήλωσε|ανακοίνωσε|είναι|ήταν)\b/iu.test(value);
+  return !/(?<![\p{L}\p{N}_])(?:was|were|is|are|said|says|will|have|has|had|είπε|δήλωσε|ανακοίνωσε|είναι|ήταν)(?![\p{L}\p{N}_])/iu.test(value);
 }
 
 function matchesTitleLine(text: string, title: string): boolean {

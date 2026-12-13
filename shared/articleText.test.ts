@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cleanupArticle, cleanArticleText, filterClaimSpans, isSkippableFragment } from "./articleText";
+import { cleanupArticle, cleanArticleText, filterClaimSpans, isChromeLine, isSkippableFragment } from "./articleText";
 import { splitSentences } from "./sentences";
 
 describe("cleanArticleText", () => {
@@ -26,7 +26,7 @@ describe("cleanArticleText", () => {
     const raw = [
       "16, 2026, in San Diego.",
       "16, 2026, in San Diego.",
-      "We use cookies to measure visits. Accept all cookies to continue browsing this video page today.",
+      "Accept all",
       "",
       "The coastal plant received a federal loan that will fund the restart, according to the filing released on Monday.",
       "Photograph: Ada Lovelace/Getty",
@@ -38,7 +38,7 @@ describe("cleanArticleText", () => {
     expect(text).toContain("federal loan");
     expect(text).toContain("licence review");
     expect(text).not.toContain("San Diego");
-    expect(text).not.toContain("cookies");
+    expect(text).not.toContain("Accept all");
     expect(text).not.toContain("Photograph");
     expect(text).not.toContain("AP Photo");
     expect(text.match(/federal loan/g)).toHaveLength(1);
@@ -51,7 +51,7 @@ describe("cleanArticleText", () => {
       "Our personalization engine recommends more stories from the politics desk.",
       "Get email alerts when this story is updated throughout the day.",
       "",
-      "Η κυβέρνηση ανακοίνωσε νέο πλαίσιο για τον τουρισμό μετά τη σύνοδο. Εκδόσεις Καθημερινής Reimagine Tourism πακέτα για επισκέπτες.",
+      "Η κυβέρνηση ανακοίνωσε νέο πλαίσιο για τον τουρισμό μετά τη σύνοδο των υπουργών. Εκδόσεις Καθημερινής Reimagine Tourism πακέτα για επισκέπτες.",
       "",
       "The coastal plant received a federal loan that will fund the restart, according to the filing released on Monday.",
       "",
@@ -208,6 +208,47 @@ describe("cleanArticleText", () => {
     expect(text).not.toContain("Celebrity");
     expect(text).not.toContain("Red Carpet");
     expect(filtered.ignored).toBeGreaterThanOrEqual(2);
+  });
+
+  it("keeps news sentences that start like a menu or mention a privacy policy", () => {
+    const english = [
+      "World Health Organization officials said the outbreak was contained in the capital.",
+      "Home Secretary Suella Braverman said 1,200 people crossed the Channel on Thursday.",
+      "Share prices fell 12% after the opening bell in London.",
+      "The company was fined €20 million because its privacy policy hid a leak of user records.",
+    ].join("\n\n");
+    const greek = [
+      "Αρχική",
+      "Κόσμος",
+      "Πολιτική απορρήτου",
+      "Αποδοχή όλων",
+      "Ο Παγκόσμιος Οργανισμός Υγείας ανακοίνωσε ότι η επιδημία περιορίστηκε στην πρωτεύουσα.",
+      "Η υπουργός Εσωτερικών είπε ότι 1.200 άνθρωποι πέρασαν τα σύνορα την Πέμπτη.",
+      "Οι μετοχές έπεσαν 12% στο άνοιγμα της αγοράς στο Λονδίνο.",
+      "Η Ευρωπαϊκή Επιτροπή επέβαλε πρόστιμο επειδή η πολιτική απορρήτου απέκρυψε τη διαρροή 2,4 εκατομμυρίων λογαριασμών.",
+    ].join("\n");
+    const kept = cleanArticleText(english);
+    expect(kept).toContain("World Health Organization");
+    expect(kept).toContain("Home Secretary");
+    expect(kept).toContain("1,200");
+    expect(kept).toContain("Share prices fell 12%");
+    expect(kept).toContain("privacy policy");
+    for (const line of english.split("\n\n")) expect(isSkippableFragment(line)).toBe(false);
+    const greekKept = cleanArticleText(greek);
+    expect(greekKept).not.toContain("Αρχική");
+    expect(greekKept).not.toContain("Αποδοχή");
+    expect(greekKept).toContain("Παγκόσμιος Οργανισμός Υγείας");
+    expect(greekKept).toContain("1.200");
+    expect(greekKept).toContain("12%");
+    expect(greekKept).toContain("πολιτική απορρήτου");
+    expect(isSkippableFragment("Αρχική")).toBe(true);
+    expect(isSkippableFragment("Πολιτική απορρήτου")).toBe(true);
+    expect(isChromeLine("Κόσμος")).toBe(true);
+    expect(isChromeLine("Home")).toBe(true);
+    expect(isChromeLine("Share prices fell 12%")).toBe(false);
+    const quoted = "Μητσοτάκης — δήλωσε ότι η συμφωνία υπογράφηκε χθες το βράδυ στην Άγκυρα και ισχύει από σήμερα.";
+    expect(cleanArticleText(quoted)).toContain("δήλωσε");
+    expect(cleanArticleText("The minister said the treaty was signed last night.")).toContain("said");
   });
 
   it("keeps a title headline that has no sentence punctuation", () => {
