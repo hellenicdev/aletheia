@@ -523,6 +523,39 @@ describe("aggregateScore", () => {
     expect(score.verdict).toContain("not a reputation judgement");
   });
 
+  it("leaves model-knowledge labels out of the score", () => {
+    const sourcedFalse = aggregateScore([segment("False")], {
+      contradictionCount: 0,
+      searchEnabled: true,
+      uiLanguage: "en",
+    });
+    const withMemory = aggregateScore(
+      [segment("False"), { ...segment("True", 0.55, false), modelKnowledge: true }],
+      { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
+    );
+    expect(withMemory.factualAccuracy).toBe(sourcedFalse.factualAccuracy);
+    expect(withMemory.overall).toBe(sourcedFalse.overall);
+    expect(withMemory.verdict).toContain("1 claim is labelled from model knowledge");
+    expect(withMemory.verdict).toContain("not included in the score");
+    const rememberedFalse = aggregateScore(
+      [segment("True"), { ...segment("False", 0.9, false), modelKnowledge: true }],
+      { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
+    );
+    const clean = aggregateScore([segment("True")], {
+      contradictionCount: 0,
+      searchEnabled: true,
+      uiLanguage: "en",
+    });
+    expect(rememberedFalse.overall).toBe(clean.overall);
+    expect(rememberedFalse.verdict).not.toContain("1 false");
+    const greek = aggregateScore(
+      [{ ...segment("True", 0.55, false), modelKnowledge: true }, segment("Unverifiable", 0.4, false)],
+      { contradictionCount: 0, searchEnabled: true, uiLanguage: "el" },
+    );
+    expect(greek.verdict).toContain("γνώση του μοντέλου");
+    expect(greek.verdict).toContain("δεν μετρά στον βαθμό");
+  });
+
   it("gives false claims more influence than a low confidence would erase", () => {
     const score = aggregateScore(
       [segment("True", 1), segment("False", 0.5)],

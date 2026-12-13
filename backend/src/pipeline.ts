@@ -679,6 +679,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
     inCoverage: segment.label !== "Not checked" && !overBudget.has(segment.id) && !creditSkipped.has(segment.id),
     countsAsGap: overBudget.has(segment.id) || creditSkipped.has(segment.id),
     countsTowardScore: segment.label !== "Not checked" && !cutShort.has(segment.id),
+    modelKnowledge: segment.evidenceMode === "model-knowledge-only" && (segment.label === "True" || segment.label === "Misleading"),
   }));
   const coverage = coverageOf(scoredSegments);
   const claimsVerified = coverage.verified;
@@ -1031,6 +1032,9 @@ export async function checkRemainingClaims(
       inCoverage: segment.label !== "Not checked",
       countsAsGap: segment.label === "Not checked",
       countsTowardScore: segment.label !== "Not checked",
+      modelKnowledge:
+        segment.evidenceMode === "model-knowledge-only" &&
+        (segment.label === "True" || segment.label === "Misleading"),
     }));
     const coverage = coverageOf(scored);
     const provisional = isProvisionalScore({

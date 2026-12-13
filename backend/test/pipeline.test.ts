@@ -356,7 +356,8 @@ describe("analyze", () => {
     expect(result.segments[1].label).toBe("Unverifiable");
     expect(result.meta.searchStatus).toEqual({ state: "ok", reason: null, provider: "firecrawl" });
     expect(result.claimsVerified).toBe(0);
-    expect(result.claimsTotal).toBe(2);
+    expect(result.claimsTotal).toBe(1);
+    expect(result.score.verdict).toContain("not included in the score");
     expect(result.provisional).toBe(true);
   });
 

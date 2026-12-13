@@ -767,17 +767,17 @@ export function applyEvidence(input: {
   }
 
   if (!input.searchEnabled) {
-    const downgrade =
-      DECIDED.has(label) && looksLikeNewsOrFigure(input.claimText);
+    const refusedFalse = label === "False";
+    const downgrade = refusedFalse || (DECIDED.has(label) && looksLikeNewsOrFigure(input.claimText));
     return {
       label: downgrade ? "Unverifiable" : label,
       confidence: Math.min(confidence, 0.55),
       explanation: downgrade
-        ? unverifiableExplanation(input.uiLanguage, "model-only")
+        ? unverifiableExplanation(input.uiLanguage, refusedFalse ? "not-contradiction" : "model-only")
         : input.explanation,
       sources: [],
       evidenceMode: "model-knowledge-only",
-      unverifiableReason: downgrade ? "model_only" : null,
+      unverifiableReason: downgrade ? (refusedFalse ? "downgraded_not_contradiction" : "model_only") : null,
     };
   }
 
@@ -840,6 +840,16 @@ export function applyEvidence(input: {
       input.allowModelKnowledge &&
       !looksLikeNewsOrFigure(input.claimText)
     ) {
+      if (label === "False") {
+        return {
+          label: "Unverifiable",
+          confidence: Math.min(confidence, 0.45),
+          explanation: unverifiableExplanation(input.uiLanguage, "not-contradiction"),
+          sources: [],
+          evidenceMode: "web-search",
+          unverifiableReason: "downgraded_not_contradiction",
+        };
+      }
       return {
         label,
         confidence: Math.min(confidence, 0.55),
