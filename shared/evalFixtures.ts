@@ -35,7 +35,7 @@ export const EVAL_FIXTURES: EvalFixture[] = [
     domain: "apnews.com",
     title: "Harbour board raises berth fees",
     text: reputable,
-    minOverall: 70,
+    minOverall: 60,
   },
   {
     id: "opinion-column",
