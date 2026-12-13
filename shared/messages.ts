@@ -12,6 +12,13 @@ export function analysisInterruptedMessage(lang: UiLanguage): string {
     : "The analysis was interrupted before a verdict could be sent. Try again.";
 }
 
+export function refreshCooldownMessage(lang: UiLanguage, retryAfterSeconds: number): string {
+  const minutes = Math.max(1, Math.ceil(retryAfterSeconds / 60));
+  return lang === "el"
+    ? `Αυτή η αναφορά ελέγχθηκε πρόσφατα. Δοκιμάστε ξανά σε ${minutes} λεπτά.`
+    : `This report was checked recently. Try again in ${minutes} minutes.`;
+}
+
 export function analysisFailedMessage(lang: UiLanguage): string {
   return lang === "el"
     ? "Η ανάλυση δεν ολοκληρώθηκε. Δοκιμάστε ξανά ή επικολλήστε το κείμενο."

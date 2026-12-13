@@ -1,5 +1,11 @@
 import type { AnalysisResult } from "../../shared/types";
-import { cacheApiAnalysisCache, normaliseAnalysisUrl, storeAnalysis, type AnalysisCache } from "./analysisCache";
+import {
+  cacheApiAnalysisCache,
+  normaliseAnalysisUrl,
+  storeAnalysis,
+  usableCachedAnalysis,
+  type AnalysisCache,
+} from "./analysisCache";
 import type { Env } from "./config";
 import { errorFields, logEvent } from "./log";
 import { bindDurableCaches, DurableRateGate } from "./rateLimiter";
@@ -141,7 +147,7 @@ async function handleMention(
     return keep(seen(state));
   }
   const cached = await cache.get(link, lang);
-  let result = cached;
+  let result = cached && usableCachedAnalysis(cached, now) ? cached : null;
   if (!result) {
     if (state.fresh >= caps.fresh) return keep(seen(state));
     const reserved = await reserveFresh(env, deps, author, now);

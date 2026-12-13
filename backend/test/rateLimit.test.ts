@@ -297,8 +297,36 @@ describe("analyze guards", () => {
     expect(scheme.status).toBe(400);
     const long = await handleRequest(post({ text: "a".repeat(LIMITS.maxArticleChars + 1) }), env, { gate, now });
     expect(long.status).toBe(413);
-    const foreign = await handleRequest(post({ text: "a".repeat(80) }, "https://hellenicdev.github.io"), env, { gate, now });
+    const pages = await handleRequest(
+      new Request("https://worker.test/api/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://hellenicdev.github.io", "CF-Connecting-IP": "203.0.113.8" },
+        body: "not-json",
+      }),
+      env,
+      { gate, now },
+    );
+    expect(pages.status).toBe(400);
+    const remaining = await handleRequest(
+      new Request("https://worker.test/api/analyze/remaining", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://hellenicdev.github.io" },
+        body: "not-json",
+      }),
+      env,
+      { gate, now },
+    );
+    expect(remaining.status).toBe(400);
+    const dropped = await handleRequest(
+      post({ text: "a".repeat(80) }, "https://hellenicdev.github.io"),
+      { ...env, ALLOWED_ORIGINS: "https://hellenicdev.eu" },
+      { gate, now },
+    );
+    expect(dropped.status).toBe(403);
+    const foreign = await handleRequest(post({ text: "a".repeat(80) }, "https://evil.example"), env, { gate, now });
     expect(foreign.status).toBe(403);
+    const oddPort = await handleRequest(post({ text: "a".repeat(80) }, "http://localhost:9999"), env, { gate, now });
+    expect(oddPort.status).toBe(403);
     const missing = await handleRequest(
       new Request("https://worker.test/api/analyze", {
         method: "POST",
@@ -336,6 +364,123 @@ describe("analyze guards", () => {
     expect(response.headers.get("access-control-expose-headers")).toContain("x-aletheia-cache");
     expect(await response.text()).toContain("Cached");
     expect(gate.book.ips["203.0.113.8"]?.recent).toHaveLength(1);
+  });
+
+  it("does not refresh a finished report inside the hour or replay a cut-short one", async () => {
+    const now = Date.parse("2026-12-13T08:00:00.000Z");
+    const page = "https://www.reuters.com/world/story";
+    const finished = {
+      article: { title: "Cached", text: "The council voted." },
+      degraded: false,
+      provisional: false,
+      analyzedAt: new Date(now - 5 * 60_000).toISOString(),
+      segments: [],
+      meta: {
+        searchDegraded: false,
+        consistencyFailed: false,
+        searchStatus: { state: "ok", reason: null, provider: "tavily" },
+      },
+    } as AnalysisResult;
+    let fetches = 0;
+    const blocked = {
+      async reserve() {
+        throw new Error("refresh reserved a slot");
+      },
+      async release() {
+        throw new Error("release");
+      },
+    };
+    const cooled = await handleRequest(post({ url: page, refresh: true }), env, {
+      gate: blocked,
+      now: () => now,
+      fetchImpl: async () => {
+        fetches += 1;
+        return new Response("no");
+      },
+      analysisCache: {
+        async get() {
+          return finished;
+        },
+        async put() {
+          throw new Error("put");
+        },
+      },
+    });
+    expect(cooled.status).toBe(429);
+    expect(((await cooled.json()) as { code: string }).code).toBe("refresh_cooldown");
+    expect(fetches).toBe(0);
+
+    let reserved = 0;
+    const refusing = {
+      async reserve() {
+        reserved += 1;
+        return { ok: false as const, code: "ip_daily" as const, retryAfter: 30 };
+      },
+      async release() {},
+    };
+    const old = { ...finished, analyzedAt: new Date(now - 2 * 60 * 60 * 1000).toISOString() };
+    const again = await handleRequest(post({ url: page, refresh: true }), env, {
+      gate: refusing,
+      now: () => now,
+      fetchImpl: async () => {
+        fetches += 1;
+        return new Response("no");
+      },
+      analysisCache: {
+        async get() {
+          return old;
+        },
+        async put() {},
+      },
+    });
+    expect(again.status).toBe(429);
+    expect(((await again.json()) as { code: string }).code).toBe("ip_daily");
+    expect(reserved).toBe(1);
+    expect(fetches).toBe(0);
+
+    const cutShort = { ...finished, degraded: true, analyzedAt: undefined };
+    const legacy = await handleRequest(post({ url: page }), env, {
+      gate: refusing,
+      now: () => now,
+      analysisCache: {
+        async get() {
+          return cutShort;
+        },
+        async put() {},
+      },
+    });
+    expect(legacy.status).toBe(429);
+    expect(reserved).toBe(2);
+
+    const recent = { ...finished, degraded: true, analyzedAt: new Date(now - 60_000).toISOString() };
+    const replay = await handleRequest(post({ url: page }), env, {
+      gate: refusing,
+      now: () => now,
+      analysisCache: {
+        async get() {
+          return recent;
+        },
+        async put() {},
+      },
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.headers.get("x-aletheia-cache")).toBe("hit");
+    expect(reserved).toBe(2);
+
+    const shared = await handleRequest(
+      new Request(`https://worker.test/api/cached?url=${encodeURIComponent(page)}`),
+      env,
+      {
+        now: () => now,
+        analysisCache: {
+          async get() {
+            return cutShort;
+          },
+          async put() {},
+        },
+      },
+    );
+    expect(await shared.json()).toEqual({ cached: false });
   });
 
   it("returns 429 with Retry-After when the Tavily day is spent", async () => {
@@ -538,8 +683,11 @@ describe("analyze guards", () => {
 
     const { IP_LIMITER, TAVILY_CREDITS } = durableNamespaces();
     const PIPELINE_CACHE = singleNamespace(new PipelineCache({ storage: sqliteStore() }));
-    const probed = await handleRequest(new Request("https://worker.test/api/health?probe=1"), {
+    const probed = await handleRequest(new Request("https://worker.test/api/health?probe=1", {
+      headers: { "X-Aletheia-Probe": "probe-test-secret" },
+    }), {
       OPENAI_API_KEY: "test-key",
+      HEALTH_PROBE_SECRET: "probe-test-secret",
       IP_LIMITER,
       TAVILY_CREDITS,
       PIPELINE_CACHE,

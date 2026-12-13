@@ -130,7 +130,7 @@ The site is a static Vite build. It is served at `https://hellenicdev.eu/alethei
 2. Under **Build and deployment**, set **Source** to **GitHub Actions**.
 3. Merge to `main`. `.github/workflows/pages.yml` builds `dist/` and deploys it.
 
-The browser origins are `https://hellenicdev.eu` and `https://hellenicdev.github.io` (no path). Both are on the worker’s allow list. Add any other origin to `ALLOWED_ORIGINS` before you use it. Requests with a different `Origin` header are rejected. `http://localhost:5173` and `http://127.0.0.1:5173` stay allowed for local development.
+The browser origins are `https://hellenicdev.eu` and `https://hellenicdev.github.io` (no path). CORS and `POST /api/analyze` use the same `ALLOWED_ORIGINS` list. Add any other origin there before you use it. A request whose `Origin` is not on that list is rejected, including an analysis from a host that was only named in the README. `http://localhost:5173` and `http://127.0.0.1:5173` stay allowed because they are on the list, not because every localhost port is.
 
 If the repository name changes, update `PAGES_BASE` in the workflow to `/<repo>/`.
 
@@ -138,11 +138,19 @@ If the repository name changes, update `PAGES_BASE` in the workflow to `/<repo>/
 
 `GET /api/health` reports whether the secrets are present. It does not call the providers. It also reports `limiter` (`durable-object` or `missing`), `bindings.ipLimiter`, `bindings.tavilyCredits`, `bindings.pipelineCache`, and `pipelineVersion`. None of those fields contain a secret.
 
-`GET /api/health?probe=1` makes one chat completion, one Firecrawl search, and, when `TAVILY_API_KEY` is set, one Tavily search (`eiffel tower`, one result, no raw content). Each provider result is cached for 60 seconds so a health poll does not bill a search every time. The chat budget is 4096 tokens because Beam spends tokens on reasoning before the answer. `probe.llm` is `{ ok, status }` plus `finishReason`, `field`, and a `preview` of the first 300 characters of the raw model text (secrets removed). `field` is where that text lived (`content`, `reasoning_content`, `thinking`, `reasoning`, or `refusal`). Analysis calls use the same parser with an 8192-token budget sent as `max_completion_tokens`. `probe.firecrawl` and `probe.tavily` are each `{ ok, status }` or `{ ok: false, status, error }`. A missing Tavily key is reported on `probe.tavily` and does not by itself fail the probe when Firecrawl is up. A Firecrawl or Tavily 402 or 432 is `reason: out_of_credits`. The overall `ok` flag is true when the model is up and at least one search provider is up. `probe.limiter` is a read-only Durable Object ping: `{ ok: true }` or `{ ok: false, error }`. Failures are also written with `console.error` for `wrangler tail`. Probes are limited to 10 per IP per window.
+`GET /api/health?probe=1` is off until you set the worker secret `HEALTH_PROBE_SECRET` (`npx wrangler secret put HEALTH_PROBE_SECRET`). It is not a `[vars]` entry. Send it in the `X-Aletheia-Probe` header. A missing secret answers 404. A wrong or missing header answers 401. Neither calls a provider.
+
+An authenticated probe makes one chat completion, one Firecrawl search, and, when `TAVILY_API_KEY` is set, one Tavily search (`eiffel tower`, one result, no raw content). That Tavily search charges one credit on the same ledger as an analysis, and the probe takes a visitor slot on the same per-IP and site-wide gates. The result is memoised for 60 seconds, and overlapping probes in one isolate share a single run, so a poll does not bill again. The chat budget is 4096 tokens because Beam spends tokens on reasoning before the answer. `probe.llm` is `{ ok, status }` plus `finishReason`, `field`, and a `preview` of the first 300 characters of the raw model text (secrets removed). `field` is where that text lived (`content`, `reasoning_content`, `thinking`, `reasoning`, or `refusal`). Analysis calls use the same parser with an 8192-token budget sent as `max_completion_tokens`. `probe.firecrawl` and `probe.tavily` are each `{ ok, status }` or `{ ok: false, status, error }`. A missing Tavily key is reported on `probe.tavily` and does not by itself fail the probe when Firecrawl is up. A Firecrawl or Tavily 402 or 432 is `reason: out_of_credits`. The overall `ok` flag is true when the model is up and at least one search provider is up. `probe.limiter` is a read-only Durable Object ping: `{ ok: true }` or `{ ok: false, error }`. Failures are also written with `console.error` for `wrangler tail`.
 
 A finished analysis also puts those lines on `meta.warnings` when a model or search call fails and the audit continues without it. Opinion and rhetorical sentences are not relabelled Unverifiable because search failed.
 
 `OPENAI_MODEL` is sent as configured. The default in `wrangler.toml` is `Beam-501B-A23B`. Reflection's chat docs currently show `Beam-1.0-501B-A23B`. If the probe's llm error is HTTP 400, the body says whether that id was rejected.
+
+## Cached reports
+
+A finished analysis is stored for 24 hours. A run that was cut short, marked provisional, or whose consistency check did not finish is stored for 5 minutes. An older cut-short report that has no `analyzedAt` is not served again. The report and the share text include that time when it is present.
+
+`"refresh": true` on `POST /api/analyze` skips the stored report and runs again, through the same visitor and credit limits. A finished report cannot be refreshed until an hour after `analyzedAt`, so a loop cannot spend a search credit on a result that is already complete.
 
 ## Limits
 

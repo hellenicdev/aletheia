@@ -191,7 +191,14 @@ const env = {
   OPENAI_MODEL: "Beam-501B-A23B",
   OPENAI_BASE_URL: "https://api.reflection.ai/openai/v1",
   ALLOW_MEMORY_LIMITER: "1",
+  HEALTH_PROBE_SECRET: "probe-test-secret",
 };
+
+function probeRequest(): Request {
+  return new Request("https://worker.test/api/health?probe=1", {
+    headers: { "X-Aletheia-Probe": "probe-test-secret" },
+  });
+}
 
 describe("analyze", () => {
   it("grounds labels in retrieved pages and discards invented URLs", async () => {
@@ -1027,6 +1034,8 @@ describe("analyze", () => {
     expect(result.score.verdict.toLowerCase()).toContain("outlet is unknown");
     expect(result.meta.outlet).toBe("unknown");
     expect(result.meta.warnings.some((warning) => /consistency timed out/i.test(warning))).toBe(true);
+    expect(result.meta.consistencyFailed).toBe(true);
+    expect(result.analyzedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   });
 
   it("treats an ERT news URL as opinion when the article category is Απόψεις", async () => {
@@ -1776,7 +1785,7 @@ describe("handleRequest", () => {
       });
     };
     const response = await handleRequest(
-      new Request("https://worker.test/api/health?probe=1"),
+      probeRequest(),
       env,
       { fetchImpl, rate: { buckets: new Map(), inFlight: { count: 0 } }, now: () => 1 },
     );
@@ -1815,7 +1824,7 @@ describe("handleRequest", () => {
     };
     const rate = () => ({ buckets: new Map(), inFlight: { count: 0 } });
     const probeAt = async (now: number) => {
-      const response = await handleRequest(new Request("https://worker.test/api/health?probe=1"), env, {
+      const response = await handleRequest(probeRequest(), env, {
         fetchImpl,
         rate: rate(),
         now: () => now,
@@ -1871,7 +1880,7 @@ describe("handleRequest", () => {
     };
     const probeAt = async (now: number) => {
       const response = await handleRequest(
-        new Request("https://worker.test/api/health?probe=1"),
+        probeRequest(),
         { ...env, TAVILY_API_KEY: "tavily-test-key" },
         {
           fetchImpl,
@@ -1965,8 +1974,9 @@ describe("handleRequest", () => {
       );
     };
     const probe = async () => {
+      clearProbeCache();
       const response = await handleRequest(
-        new Request("https://worker.test/api/health?probe=1"),
+        probeRequest(),
         env,
         { fetchImpl, rate: { buckets: new Map(), inFlight: { count: 0 } }, now: () => 2 },
       );

@@ -582,6 +582,14 @@ input::placeholder {
 
 .verdict.is-ready { animation: rise 480ms ease both; }
 
+.checked-at {
+  margin: 6px 0 0;
+  color: var(--faint);
+  font-size: 13px;
+}
+
+.checked-at[hidden] { display: none; }
+
 .share-backdrop {
   position: fixed;
   inset: 0;

@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { canonicalUrl } from "../../shared/citations";
 import {
+  COMPLETE_CACHE_TTL_SECONDS,
+  PARTIAL_CACHE_TTL_SECONDS,
+  analysisCacheTtlSeconds,
   analysisCacheUrl,
+  isCompleteAnalysis,
   normaliseAnalysisUrl,
   normaliseCachedText,
   shouldCacheAnalysis,
   storeAnalysis,
   textAnalysisCacheUrl,
+  usableCachedAnalysis,
   type AnalysisCache,
 } from "../src/analysisCache";
 import type { AnalysisResult } from "../../shared/types";
@@ -69,16 +74,16 @@ describe("analysis cache key", () => {
 describe("analysis cache writes", () => {
   const page = "https://example.com/story";
 
-  function recorded(): { cache: AnalysisCache; puts: string[] } {
-    const puts: string[] = [];
+  function recorded(): { cache: AnalysisCache; puts: { key: string; ttl?: number }[] } {
+    const puts: { key: string; ttl?: number }[] = [];
     return {
       puts,
       cache: {
         async get() {
           return null;
         },
-        async put(url, _result, language) {
-          puts.push(analysisCacheUrl(url, language));
+        async put(url, _result, language, ttl) {
+          puts.push({ key: analysisCacheUrl(url, language), ttl });
         },
       },
     };
@@ -98,8 +103,9 @@ describe("analysis cache writes", () => {
     const { cache, puts } = recorded();
     const result = verdict({ state: "ok", reason: null }, true);
     expect(shouldCacheAnalysis(result)).toBe(true);
+    expect(analysisCacheTtlSeconds(result)).toBe(COMPLETE_CACHE_TTL_SECONDS);
     await storeAnalysis(cache, { url: page }, "en", result);
-    expect(puts).toEqual([analysisCacheUrl(page, "en")]);
+    expect(puts).toEqual([{ key: analysisCacheUrl(page, "en"), ttl: COMPLETE_CACHE_TTL_SECONDS }]);
   });
 
   it("does not cache an unavailable result", async () => {
@@ -126,10 +132,11 @@ describe("analysis cache writes", () => {
     const result = verdict({ state: "ok", reason: null }, true);
     result.article = { sourceUrl: "https://example.com/story/canonical" } as AnalysisResult["article"];
     await storeAnalysis(cache, { url: page }, "el", result);
-    expect(puts).toEqual([
+    expect(puts.map((item) => item.key)).toEqual([
       analysisCacheUrl(page, "el"),
       analysisCacheUrl("https://example.com/story/canonical", "el"),
     ]);
+    expect(puts.every((item) => item.ttl === COMPLETE_CACHE_TTL_SECONDS)).toBe(true);
   });
 
   it("does not write a second key when the article URL normalises to the same cache entry", async () => {
@@ -137,7 +144,7 @@ describe("analysis cache writes", () => {
     const result = verdict({ state: "ok", reason: null }, true);
     result.article = { sourceUrl: "http://example.com/story/" } as AnalysisResult["article"];
     await storeAnalysis(cache, { url: page }, "en", result);
-    expect(puts).toEqual([analysisCacheUrl(page, "en")]);
+    expect(puts).toEqual([{ key: analysisCacheUrl(page, "en"), ttl: COMPLETE_CACHE_TTL_SECONDS }]);
   });
 
   it("matches a share permalink to the cache key after the url query is decoded", () => {
@@ -152,12 +159,50 @@ describe("analysis cache writes", () => {
     expect(analysisCacheUrl(greekUrl, "el")).not.toBe(analysisCacheUrl(article, "en"));
   });
 
-  it("caches a partial search that still cites a source", async () => {
+  it("keeps a partial search for a few minutes, with or without a citation", async () => {
     const { cache, puts } = recorded();
-    const result = verdict({ state: "partial", reason: "failed" }, true);
-    expect(shouldCacheAnalysis(result)).toBe(true);
-    await storeAnalysis(cache, { url: page }, "en", result);
-    expect(puts).toEqual([analysisCacheUrl(page)]);
-    expect(shouldCacheAnalysis(verdict({ state: "partial", reason: "failed" }, false))).toBe(false);
+    const cited = verdict({ state: "partial", reason: "failed" }, true);
+    const empty = verdict({ state: "partial", reason: "failed" }, false);
+    expect(isCompleteAnalysis(cited)).toBe(false);
+    expect(analysisCacheTtlSeconds(cited)).toBe(PARTIAL_CACHE_TTL_SECONDS);
+    expect(analysisCacheTtlSeconds(empty)).toBe(PARTIAL_CACHE_TTL_SECONDS);
+    await storeAnalysis(cache, { url: page }, "en", cited);
+    expect(puts).toEqual([{ key: analysisCacheUrl(page), ttl: PARTIAL_CACHE_TTL_SECONDS }]);
+  });
+
+  it("does not keep a cut-short or failed run for a day", () => {
+    const cutShort = verdict({ state: "ok", reason: null }, true);
+    cutShort.degraded = true;
+    cutShort.claimsVerified = 5;
+    cutShort.claimsTotal = 12;
+    const timedOut = verdict({ state: "ok", reason: null }, false);
+    timedOut.degraded = true;
+    timedOut.segments[0] = { ...timedOut.segments[0], unverifiableReason: "check_failed" };
+    const thin = verdict({ state: "ok", reason: null }, true);
+    thin.provisional = true;
+    const inconsistent = verdict({ state: "ok", reason: null }, true);
+    inconsistent.meta.consistencyFailed = true;
+    const credits = verdict({ state: "ok", reason: null }, true);
+    credits.meta.creditLimit = "tavily_daily";
+    for (const result of [cutShort, timedOut, thin, inconsistent]) {
+      expect(isCompleteAnalysis(result)).toBe(false);
+      expect(analysisCacheTtlSeconds(result)).toBe(PARTIAL_CACHE_TTL_SECONDS);
+    }
+    expect(analysisCacheTtlSeconds(credits)).toBeNull();
+    expect(shouldCacheAnalysis(credits)).toBe(false);
+  });
+
+  it("serves a fresh partial and refuses a legacy cut-short row", () => {
+    const now = Date.parse("2026-12-13T08:00:00.000Z");
+    const partial = verdict({ state: "ok", reason: null }, true);
+    partial.degraded = true;
+    expect(usableCachedAnalysis(partial, now)).toBe(false);
+    partial.analyzedAt = new Date(now - 60_000).toISOString();
+    expect(usableCachedAnalysis(partial, now)).toBe(true);
+    partial.analyzedAt = new Date(now - PARTIAL_CACHE_TTL_SECONDS * 1000).toISOString();
+    expect(usableCachedAnalysis(partial, now)).toBe(false);
+    const finished = verdict({ state: "ok", reason: null }, true);
+    expect(usableCachedAnalysis(finished, now)).toBe(true);
+    expect(usableCachedAnalysis({ article: { title: "Cached" } } as AnalysisResult, now)).toBe(true);
   });
 });

@@ -8,6 +8,7 @@ compatibility_date = "2026-10-01"
 #   npx wrangler secret put TAVILY_API_KEY
 #   npx wrangler secret put X_BOT_ENABLED
 #   npx wrangler secret put X_BOT_DAILY_CAP
+#   npx wrangler secret put HEALTH_PROBE_SECRET
 [vars]
 OPENAI_BASE_URL = "https://api.reflection.ai/openai/v1"
 OPENAI_MODEL = "Beam-501B-A23B"
@@ -22,6 +23,8 @@ TAVILY_MONTHLY_CREDITS = "950"
 # overwrites [vars] and would turn the bot off. Set them with the commands
 # above. Absent X_BOT_ENABLED leaves the cron off. Absent or invalid
 # X_BOT_DAILY_CAP is 0, so only cache-hit replies run.
+# HEALTH_PROBE_SECRET is also a secret, not a [vars] entry. Absent, paid
+# health probes are disabled. Do not put it here.
 X_BOT_PER_USER_DAILY = "3"
 X_BOT_MAX_REPLIES_DAILY = "30"
 X_BOT_USER_ID = "2115409689869475840"

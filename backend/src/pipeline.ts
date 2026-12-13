@@ -624,10 +624,12 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
   const evidenceBacked = [...evidence.values()].filter((items) => items.length > 0).length;
   if (searchProvider === "tavily" && searchErrors === 0) providerReason = null;
   let contradictions: Contradiction[] = [];
+  let consistencyFailed = false;
   const skipConsistency = providerReason !== null && evidenceBacked === 0;
+  const consistencyCandidates = ordered.filter((segment) => isConsistencyClaim(segment.label)).length;
   if (!signal.aborted && consistencyMs >= 200 && budget.canSpend(1) && !skipConsistency) {
     try {
-      contradictions = await withTimeout(
+      const found = await withTimeout(
         findContradictions({
           segments: ordered,
           uiLanguage,
@@ -642,10 +644,15 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
         consistencyMs + 400,
         "consistency timed out",
       );
+      contradictions = found.contradictions;
+      consistencyFailed = found.failed;
     } catch (error) {
       remember(warnings, error, "llm");
       contradictions = [];
+      consistencyFailed = consistencyCandidates >= 2;
     }
+  } else if (!skipConsistency && consistencyCandidates >= 2) {
+    consistencyFailed = true;
   }
   tick();
 
@@ -717,6 +724,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
     contradictions,
     truncated: segmented.truncated || ingested.truncated,
     degraded: cutShort.size > 0,
+    analyzedAt: new Date().toISOString(),
     claimsVerified,
     claimsCovered,
     claimsTotal,
@@ -733,6 +741,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
       outlet,
       subrequests: budget.snapshot(),
       ignoredLines: (ingested.ignoredLines ?? 0) + segmented.ignoredLines,
+      consistencyFailed,
       ...(creditLimit ? { creditLimit } : {}),
     },
   };
@@ -991,8 +1000,9 @@ export async function checkRemainingClaims(
 
     stage("score", "start");
     let contradictions = prior.contradictions ?? [];
-    const beforeWarnings = warnings.length;
+    let consistencyFailed = prior.meta.consistencyFailed === true;
     const consistencyMs = Math.min(8_000, deadline - Date.now() - 500);
+    const consistencyCandidates = segments.filter((segment) => isConsistencyClaim(segment.label)).length;
     if (!signal.aborted && consistencyMs >= 200 && budget.canSpend(1)) {
       const found = await findContradictions({
         segments,
@@ -1005,7 +1015,13 @@ export async function checkRemainingClaims(
         timeoutMs: consistencyMs,
         signal,
       });
-      contradictions = warnings.length > beforeWarnings ? prior.contradictions ?? [] : found;
+      if (found.failed) consistencyFailed = true;
+      else {
+        contradictions = found.contradictions;
+        consistencyFailed = false;
+      }
+    } else if (consistencyCandidates >= 2) {
+      consistencyFailed = true;
     }
     const scored = segments.map((segment) => ({
       label: segment.label,
@@ -1039,6 +1055,7 @@ export async function checkRemainingClaims(
     stage("score", "done");
     return {
       ...prior,
+      analyzedAt: new Date().toISOString(),
       segments,
       score,
       contradictions,
@@ -1056,6 +1073,7 @@ export async function checkRemainingClaims(
         requestId,
         warnings,
         subrequests: budget.snapshot(),
+        consistencyFailed,
         ...(creditLimit ? { creditLimit } : { creditLimit: null }),
       },
     };
@@ -1559,6 +1577,10 @@ function readRelevance(item: Record<string, unknown>): Record<string, boolean> |
   return flagged ? relevance : null;
 }
 
+function isConsistencyClaim(label: string): boolean {
+  return label === "True" || label === "False" || label === "Misleading" || label === "Unverifiable";
+}
+
 async function findContradictions(options: {
   segments: SegmentResult[];
   uiLanguage: UiLanguage;
@@ -1569,11 +1591,9 @@ async function findContradictions(options: {
   deadline: number;
   timeoutMs: number;
   signal?: AbortSignal;
-}): Promise<Contradiction[]> {
-  const factual = options.segments.filter((segment) =>
-    ["True", "False", "Misleading", "Unverifiable"].includes(segment.label),
-  );
-  if (factual.length < 2) return [];
+}): Promise<{ contradictions: Contradiction[]; failed: boolean }> {
+  const factual = options.segments.filter((segment) => isConsistencyClaim(segment.label));
+  if (factual.length < 2) return { contradictions: [], failed: false };
   try {
     const parsed = await completeJson({
       config: options.config,
@@ -1605,10 +1625,10 @@ async function findContradictions(options: {
       unique.push(item);
       if (unique.length === 3) break;
     }
-    return unique;
+    return { contradictions: unique, failed: false };
   } catch (error) {
     remember(options.warnings, error, "llm");
-    return [];
+    return { contradictions: [], failed: true };
   }
 }
 

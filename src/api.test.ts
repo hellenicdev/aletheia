@@ -94,6 +94,47 @@ describe("analyzeArticle stall watchdog", () => {
     expect(result.claimsVerified).toBe(1);
     expect(result.score.verdict).toBe("1 of 1");
   });
+
+  it("keeps a Word line separator inside the report", async () => {
+    const encoder = new TextEncoder();
+    const title = "Pasted\u2028from\u2029Word";
+    const payload = {
+      article: { title, text: title, sourceDomain: null, sourceUrl: null, publishedAt: null, detectedLanguage: "en" },
+      segments: [],
+      score: { overall: 10, verdict: "shown", counts: {} },
+    };
+    const raw = `event: result\ndata: ${JSON.stringify(payload)}\n\n`;
+    expect(raw).toContain("\u2028");
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(raw));
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } })),
+    );
+    const result = await analyzeArticle({ text: "x".repeat(80), uiLanguage: "en" }, () => {});
+    expect(result.article.title).toBe(title);
+  });
+
+  it("surfaces a data field that is not JSON", async () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode("event: result\ndata: {not json\n\n"));
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } })),
+    );
+    await expect(analyzeArticle({ text: "x".repeat(80), uiLanguage: "en" }, () => {})).rejects.toThrow(
+      /could not be read/,
+    );
+  });
 });
 
 describe("check remaining claims", () => {
@@ -137,6 +178,28 @@ describe("check remaining claims", () => {
     expect(error).toBeInstanceOf(AnalysisError);
     expect(error.code).toBe("tavily_daily");
     expect(error.retryAfterSeconds).toBe(3600);
+  });
+});
+
+describe("refresh", () => {
+  it("asks the worker to skip the cache", async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { refresh?: boolean; url?: string };
+      expect(body.refresh).toBe(true);
+      expect(body.url).toBe("https://example.com/story");
+      return new Response(JSON.stringify({ error: "later", code: "refresh_cooldown", retryAfter: 600 }), {
+        status: 429,
+        headers: { "Content-Type": "application/json", "Retry-After": "600" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const error = await analyzeArticle(
+      { url: "https://example.com/story", uiLanguage: "en", refresh: true },
+      () => {},
+    ).catch((caught) => caught);
+    expect(error).toBeInstanceOf(AnalysisError);
+    expect(error.code).toBe("refresh_cooldown");
+    expect(error.retryAfterSeconds).toBe(600);
   });
 });
 

@@ -39,6 +39,11 @@ export interface Env {
   X_API_SECRET?: string;
   X_ACCESS_TOKEN?: string;
   X_ACCESS_SECRET?: string;
+  /**
+   * Worker secret, not a wrangler.toml var. Set with `npx wrangler secret put HEALTH_PROBE_SECRET`.
+   * Absent disables `GET /api/health?probe=1`. The public health route never calls a provider.
+   */
+  HEALTH_PROBE_SECRET?: string;
 }
 
 export interface AppConfig {

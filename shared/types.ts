@@ -108,6 +108,8 @@ export interface AnalysisResult {
   truncated: boolean;
   /** True when budget, the deadline, or an error left some selected claims unchecked. */
   degraded: boolean;
+  /** When this report was produced. Absent on results cached before this field existed. */
+  analyzedAt?: string;
   /**
    * Selected claims labelled True, False, or Misleading that have at least one
    * relevant cited source. The verdict sentence uses this count and says
@@ -145,6 +147,11 @@ export interface AnalysisResult {
     subrequests: SubrequestCounts;
     /** Lines removed as page navigation or related headlines. Absent on older payloads. */
     ignoredLines?: number;
+    /**
+     * True when the contradiction check did not finish. Absent on older payloads.
+     * A finished check is false.
+     */
+    consistencyFailed?: boolean;
     /**
      * Set when the Tavily credit gate stopped further searches.
      * Absent on reports produced before this field existed.

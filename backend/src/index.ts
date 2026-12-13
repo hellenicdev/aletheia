@@ -1,15 +1,24 @@
 import { isRecord } from "../../shared/json";
+import { encodeSseEvent } from "../../shared/sse";
 import { LABELS, type EvidenceMode, type Label } from "../../shared/labels";
 import type { AnalysisResult, ArticlePreview, SegmentResult, StageName } from "../../shared/types";
-import { cacheApiAnalysisCache, storeAnalysis, type AnalysisCache } from "./analysisCache";
+import {
+  COMPLETE_REFRESH_COOLDOWN_MS,
+  cacheApiAnalysisCache,
+  isCompleteAnalysis,
+  storeAnalysis,
+  usableCachedAnalysis,
+  type AnalysisCache,
+} from "./analysisCache";
 import { PIPELINE_VERSION } from "./version";
 import { errorFields, logEvent } from "./log";
 import { searchReport } from "./searchReport";
 import { resolveConfig, type Env } from "./config";
-import { corsHeaders, jsonResponse } from "./cors";
+import { corsHeaders, jsonResponse, originAllowed } from "./cors";
 import { HttpError } from "./errors";
-import { LIMITS, allowRequest, type RateState } from "./limits";
-import { probeUpstreams } from "./probe";
+import { LIMITS, type RateState } from "./limits";
+import { coalesceProbe, probeMemoFresh, probeUpstreams } from "./probe";
+import { HEALTH_PROBE_HEADER, secretMatches } from "./secretMatch";
 import { analyze, checkRemainingClaims, type AnalyzeInput } from "./pipeline";
 import {
   bindDurableCaches,
@@ -36,7 +45,12 @@ import {
 import type { TavilySpend } from "./tavily";
 import { resolveFetch } from "./runtime";
 import { assertPublicHttpUrl } from "./ssrf";
-import { analysisFailedMessage, analysisInterruptedMessage, analysisTimeoutMessage } from "../../shared/messages";
+import {
+  analysisFailedMessage,
+  analysisInterruptedMessage,
+  analysisTimeoutMessage,
+  refreshCooldownMessage,
+} from "../../shared/messages";
 import { runXBot } from "./xBot";
 
 export { IpRateLimiter, PipelineCache, TavilyCredits };
@@ -57,7 +71,10 @@ export interface HandlerDeps {
   gate?: RateGate;
   /** Test hook. Production uses the ANALYZE_IP binding (3 per 60 seconds). */
   ipLimit?: { limit(options: { key: string }): Promise<{ success: boolean }> };
-  /** Same URL on this pipeline version, for 24 hours. A hit skips the per-IP quota. */
+  /**
+   * Same URL on this pipeline version. A finished report is kept for 24 hours.
+   * An unfinished one is kept for a few minutes. A hit skips the per-IP quota.
+   */
   analysisCache?: AnalysisCache;
 }
 
@@ -81,7 +98,7 @@ export async function handleRequest(
 
   const origin = request.headers.get("Origin");
   const cors = corsHeaders(origin, config.allowedOrigins);
-  if (origin && !config.allowedOrigins.includes(origin) && !localhostOrigin(origin)) {
+  if (origin && !originAllowed(origin, config.allowedOrigins)) {
     return jsonResponse({ error: "Origin not allowed." }, 403, cors);
   }
   if (request.method === "OPTIONS") {
@@ -111,15 +128,7 @@ export async function handleRequest(
     if (url.searchParams.get("probe") !== "1") {
       return jsonResponse({ ok: true, ...base }, 200, cors);
     }
-    const rate = deps.rate ?? isolateRate;
-    const now = deps.now ?? Date.now;
-    if (!allowRequest(rate, `${clientKey(request)}:probe`, now(), 10, config.rateWindowMs)) {
-      return jsonResponse({ error: "Too many health probes from this network. Try again shortly." }, 429, cors);
-    }
-    const probe = await probeUpstreams(env, resolveFetch(deps.fetchImpl), deps.now?.());
-    const limiter = await probeDurableObjects(env);
-    const searchUp = probe.firecrawl.ok || probe.tavily.ok;
-    return jsonResponse({ ok: probe.llm.ok && searchUp, ...base, probe: { ...probe, limiter } }, 200, cors);
+    return handleHealthProbe(request, env, deps, cors, base);
   }
 
   if (request.method === "GET" && path === "/api/cached") {
@@ -138,7 +147,7 @@ export async function handleRequest(
     return jsonResponse({ error: "Use POST." }, 405, cors);
   }
 
-  if (!analyzeOriginAllowed(origin)) {
+  if (!originAllowed(origin, config.allowedOrigins)) {
     return jsonResponse({ error: "Origin not allowed." }, 403, cors);
   }
 
@@ -151,7 +160,7 @@ export async function handleRequest(
   const now = deps.now ?? Date.now;
   const key = clientKey(request);
 
-  let input: AnalyzeInput;
+  let input: AnalyzeInput & { refresh: boolean };
   try {
     const raw = await readRequestBody(request, LIMITS.maxBodyBytes);
     const parsed = JSON.parse(raw) as unknown;
@@ -163,6 +172,7 @@ export async function handleRequest(
       text: typeof record.text === "string" ? record.text : undefined,
       url: typeof record.url === "string" ? record.url : undefined,
       uiLanguage: typeof record.uiLanguage === "string" ? record.uiLanguage : undefined,
+      refresh: record.refresh === true,
     };
   } catch (error) {
     if (error instanceof HttpError && error.status === 413) {
@@ -177,12 +187,29 @@ export async function handleRequest(
 
   if (env.PIPELINE_CACHE) bindDurableCaches(env.PIPELINE_CACHE);
   const analysisCache = deps.analysisCache ?? cacheApiAnalysisCache();
-  if (input.url) {
-    const cached = await analysisCache.get(input.url, lang);
-    if (cached) return streamResponse(cors, (send) => send("result", cached), "hit");
-  } else if (input.text && analysisCache.getText) {
-    const cached = await analysisCache.getText(input.text, lang);
-    if (cached) return streamResponse(cors, (send) => send("result", cached), "hit");
+  const cached = input.url
+    ? await analysisCache.get(input.url, lang)
+    : input.text && analysisCache.getText
+      ? await analysisCache.getText(input.text, lang)
+      : null;
+  const usable = cached && usableCachedAnalysis(cached, now()) ? cached : null;
+  if (usable && !input.refresh) {
+    return streamResponse(cors, (send) => send("result", usable), "hit");
+  }
+  if (input.refresh && usable && isCompleteAnalysis(usable)) {
+    const checkedAt = Date.parse(usable.analyzedAt ?? "");
+    if (Number.isFinite(checkedAt)) {
+      const age = now() - checkedAt;
+      if (age >= 0 && age < COMPLETE_REFRESH_COOLDOWN_MS) {
+        const retryAfter = Math.max(1, Math.ceil((COMPLETE_REFRESH_COOLDOWN_MS - age) / 1000));
+        return jsonResponse(
+          { error: refreshCooldownMessage(lang, retryAfter), code: "refresh_cooldown", retryAfter },
+          429,
+          cors,
+          { "Retry-After": String(retryAfter) },
+        );
+      }
+    }
   }
 
   if (!limiterReady(env, deps.gate)) {
@@ -231,6 +258,100 @@ export async function handleRequest(
     onResult: (result) => rememberAnalysis(deps, analysisCache, input, lang, result),
   });
 }
+type HealthBase = Record<string, unknown>;
+
+async function handleHealthProbe(
+  request: Request,
+  env: Env,
+  deps: HandlerDeps,
+  cors: Headers,
+  base: HealthBase,
+): Promise<Response> {
+  const secret = env.HEALTH_PROBE_SECRET?.trim() ?? "";
+  if (!secret) {
+    return jsonResponse({ error: "Paid health probes are disabled." }, 404, cors);
+  }
+  const provided = request.headers.get(HEALTH_PROBE_HEADER) ?? "";
+  if (!(await secretMatches(provided, secret))) {
+    return jsonResponse({ error: "Probe authentication failed." }, 401, cors);
+  }
+  const now = deps.now ?? Date.now;
+  if (probeMemoFresh(now())) {
+    return jsonResponse(await probeReport(env, deps, base, now()), 200, cors);
+  }
+  const report = await coalesceProbe(() => runGatedProbe(request, env, deps, base));
+  return jsonResponse(report.body, report.status, cors, report.headers);
+}
+
+async function probeReport(
+  env: Env,
+  deps: HandlerDeps,
+  base: HealthBase,
+  nowMs: number,
+): Promise<HealthBase> {
+  const probe = await probeUpstreams(env, resolveFetch(deps.fetchImpl), nowMs);
+  const limiter = await probeDurableObjects(env);
+  const searchUp = probe.firecrawl.ok || probe.tavily.ok;
+  return { ok: probe.llm.ok && searchUp, ...base, probe: { ...probe, limiter } };
+}
+
+async function runGatedProbe(
+  request: Request,
+  env: Env,
+  deps: HandlerDeps,
+  base: HealthBase,
+): Promise<{ status: number; body: unknown; headers?: Record<string, string> }> {
+  if (!limiterReady(env, deps.gate)) {
+    return { status: 503, body: { error: limitStoreMessage("en"), code: "limiter_unavailable" } };
+  }
+  const now = deps.now ?? Date.now;
+  const key = clientKey(request);
+  const gate = resolveGate(env, deps.gate);
+  const dailyCreditCap = positiveCap(env.TAVILY_DAILY_CREDITS, TAVILY_DAILY_CREDITS);
+  const monthlyCreditCap = positiveCap(env.TAVILY_MONTHLY_CREDITS, TAVILY_MONTHLY_CREDITS);
+  const held = await holdVisitor(gate, key, now, "en", new Headers(), env, dailyCreditCap, monthlyCreditCap);
+  if (held instanceof Response) return responseParts(held);
+  let releaseSlot = true;
+  try {
+    if (env.TAVILY_API_KEY?.trim() && gate.charge) {
+      const decision = await gate.charge({
+        now: held.reservedAt,
+        credits: TAVILY_CREDITS_PER_CALL,
+        dailyCreditCap,
+        monthlyCreditCap,
+      });
+      if (!decision.ok) {
+        releaseSlot = false;
+        await revertReservation(gate, key, held.reservedAt);
+        const seconds = Math.max(1, Math.ceil(decision.retryAfter));
+        return {
+          status: 429,
+          body: { error: rateLimitMessage(decision.code, seconds, "en"), code: decision.code, retryAfter: seconds },
+          headers: { "Retry-After": String(seconds) },
+        };
+      }
+    }
+    return { status: 200, body: await probeReport(env, deps, base, now()) };
+  } finally {
+    if (releaseSlot) {
+      await Promise.resolve(gate.release(key, now())).catch((error) => {
+        logEvent("limiter_release_failed", errorFields(error));
+      });
+    }
+  }
+}
+
+async function responseParts(
+  response: Response,
+): Promise<{ status: number; body: unknown; headers?: Record<string, string> }> {
+  const retry = response.headers.get("Retry-After");
+  return {
+    status: response.status,
+    body: await response.json(),
+    headers: retry ? { "Retry-After": retry } : undefined,
+  };
+}
+
 interface StreamTools {
   send: (event: string, data: unknown) => void;
   signal: AbortSignal;
@@ -270,7 +391,7 @@ function streamAnalysis(
       const send = (event: string, data: unknown) => {
         if (closed) return;
         try {
-          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+          controller.enqueue(encoder.encode(encodeSseEvent(event, data)));
         } catch {
           /* The client is already gone. finish still clears the timers. */
         }
@@ -297,9 +418,7 @@ function streamAnalysis(
             terminal = true;
             try {
               controller.enqueue(
-                encoder.encode(
-                  `event: error\ndata: ${JSON.stringify({ message: interruptedMessage, code: "interrupted" })}\n\n`,
-                ),
+                encoder.encode(encodeSseEvent("error", { message: interruptedMessage, code: "interrupted" })),
               );
             } catch {
               /* The client is already gone. */
@@ -452,7 +571,7 @@ async function handleRemaining(
   deps: HandlerDeps,
 ): Promise<Response> {
   const origin = request.headers.get("Origin");
-  if (!analyzeOriginAllowed(origin)) {
+  if (!originAllowed(origin, resolveConfig(env).allowedOrigins)) {
     return jsonResponse({ error: "Origin not allowed." }, 403, cors);
   }
   const declared = Number(request.headers.get("content-length") || "0");
@@ -807,22 +926,6 @@ function errorEvent(
   return event;
 }
 
-function localhostOrigin(origin: string): boolean {
-  try {
-    const url = new URL(origin);
-    if (url.protocol !== "http:") return false;
-    return url.hostname === "localhost" || url.hostname === "127.0.0.1";
-  } catch {
-    return false;
-  }
-}
-
-function analyzeOriginAllowed(origin: string | null): boolean {
-  if (!origin) return false;
-  if (origin === "https://hellenicdev.eu" || origin === "https://www.hellenicdev.eu") return true;
-  return localhostOrigin(origin);
-}
-
 function rejectInput(input: AnalyzeInput): { status: number; error: string } | null {
   const text = input.text?.trim() ?? "";
   const url = input.url?.trim() ?? "";
@@ -862,7 +965,7 @@ function streamResponse(
   const encoder = new TextEncoder();
   const chunks: string[] = [];
   write((event, data) => {
-    chunks.push(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    chunks.push(encodeSseEvent(event, data));
   });
   const headers = new Headers(cors);
   headers.set("Content-Type", "text/event-stream; charset=utf-8");
@@ -948,7 +1051,8 @@ async function cachedLookup(url: URL, env: Env, cors: Headers, deps: HandlerDeps
   if (env.PIPELINE_CACHE) bindDurableCaches(env.PIPELINE_CACHE);
   const cache = deps.analysisCache ?? cacheApiAnalysisCache();
   const hit = await cache.get(page, lang);
-  if (!hit) return jsonResponse({ cached: false }, 200, cors);
+  const nowMs = deps.now?.() ?? Date.now();
+  if (!hit || !usableCachedAnalysis(hit, nowMs)) return jsonResponse({ cached: false }, 200, cors);
   return jsonResponse({ cached: true, result: hit }, 200, cors);
 }
 

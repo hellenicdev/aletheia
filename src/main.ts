@@ -13,6 +13,7 @@ import { LABELS, type UiLanguage } from "../shared/labels";
 import { partialClaimsNotice } from "../shared/messages";
 import type { AnalysisResult, SearchOutageReason, SegmentResult, StageName } from "../shared/types";
 import { CONSENT_STORAGE_KEY, grantAnalytics, injectGtag, readConsent, scheduleGtag, trackAnalyzeStarted, trackPageView, trackShare } from "./analytics";
+import { formatAnalyzedAt } from "./analyzedAt";
 import { AnalysisError, analyzeArticle, checkRemainingClaims, fetchCachedAnalysis, fetchHealth } from "./api";
 import { presentStreamError } from "./errorCopy";
 import { presentLimit } from "./limitCopy";
@@ -182,6 +183,7 @@ app.innerHTML = `
             <p class="section-label" id="score-label" data-i18n="scoreLabel"></p>
             <p class="band" id="band" hidden></p>
             <p class="verdict" id="verdict" tabindex="-1" aria-live="polite"></p>
+            <p class="checked-at" id="checked-at" hidden></p>
             <p class="notice" id="notice" hidden></p>
             <div class="share" id="share">
               <button type="button" class="share-button" id="share-button" aria-haspopup="menu" aria-expanded="false" aria-controls="share-menu">
@@ -208,6 +210,7 @@ app.innerHTML = `
           <h2 class="claims-heading" id="claims-heading" data-i18n="claimsHeading"></h2>
           <div class="claims-tools">
             <button type="button" class="ghost" id="check-remaining" hidden></button>
+            <button type="button" class="ghost" id="refresh-report" hidden></button>
             <label class="sort-control">
             <span data-i18n="sortLabel"></span>
             <select id="claim-sort">
@@ -785,6 +788,8 @@ function renderScore() {
     verdictEl.textContent = "";
     verdictEl.classList.remove("is-ready");
     $<HTMLElement>("#notice").hidden = true;
+    $<HTMLElement>("#checked-at").hidden = true;
+    $<HTMLButtonElement>("#refresh-report").hidden = true;
     $<HTMLElement>("#subscores").replaceChildren();
     $<HTMLElement>("#contradictions").replaceChildren();
     $<HTMLElement>("#search-provider").hidden = true;
@@ -816,6 +821,14 @@ function renderScore() {
   const line = joinNotice(noticeParts(result));
   notice.hidden = line.length === 0;
   notice.textContent = line;
+  const when = result.analyzedAt ? formatAnalyzedAt(result.analyzedAt, state.lang) : null;
+  const checked = $<HTMLElement>("#checked-at");
+  checked.hidden = !when;
+  checked.textContent = when ? t(state.lang, "analyzedAt").replaceAll("{when}", when) : "";
+  const refresh = $<HTMLButtonElement>("#refresh-report");
+  refresh.hidden = state.sample;
+  refresh.disabled = state.running;
+  refresh.textContent = state.running ? t(state.lang, "refreshBusy") : t(state.lang, "refresh");
   renderSubs(result);
   renderContradictions(result);
   const warnings = $<HTMLElement>("#warnings");
@@ -1140,14 +1153,14 @@ async function runFixture(id: FixtureId, instant: boolean) {
   showReport(buildFixture(id, state.lang), true);
 }
 
-async function runAnalysis() {
+async function runAnalysis(refresh = false) {
   if (state.running) return;
   showError(null);
   const uiLanguage = state.lang;
-  const payload =
+  const payload: { text?: string; url?: string; uiLanguage: UiLanguage; refresh?: boolean } =
     state.mode === "url"
-      ? { url: urlInput.value.trim(), uiLanguage }
-      : { text: textInput.value.trim(), uiLanguage };
+      ? { url: urlInput.value.trim(), uiLanguage, ...(refresh ? { refresh: true } : {}) }
+      : { text: textInput.value.trim(), uiLanguage, ...(refresh ? { refresh: true } : {}) };
   if (state.mode === "url" && !payload.url) {
     showError(t(state.lang, "errorEmpty"));
     return;
@@ -1241,6 +1254,9 @@ $<HTMLElement>("#summary").addEventListener("click", (event) => {
 $<HTMLButtonElement>("#check-remaining").addEventListener("click", () => {
   void runRemaining();
 });
+$<HTMLButtonElement>("#refresh-report").addEventListener("click", () => {
+  void runAnalysis(true);
+});
 $<HTMLButtonElement>("#show-all-claims").addEventListener("click", () => {
   state.showAllClaims = !state.showAllClaims;
   renderClaims();
@@ -1316,7 +1332,9 @@ function currentShare() {
   const band = scoreBand(score, result?.provisional === true);
   const bandKey: MessageKey =
     band === "high" ? "bandHigh" : band === "mid" ? "bandMid" : band === "low" ? "bandLow" : "bandProvisional";
-  const text = shareMessage(t(state.lang, "shareText"), score, t(state.lang, bandKey));
+  const when = result?.analyzedAt ? formatAnalyzedAt(result.analyzedAt, state.lang) : null;
+  const checked = when ? t(state.lang, "shareChecked").replaceAll("{when}", when) : "";
+  const text = shareMessage(t(state.lang, "shareText"), score, t(state.lang, bandKey), checked);
   const articleUrl = articleUrlForShare();
   const url = articleUrl ? reportPermalink(state.lang, articleUrl, location) : null;
   return { text, url, subject: t(state.lang, "shareSubject"), title: t(state.lang, "shareSubject") };

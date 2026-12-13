@@ -19,10 +19,46 @@ export interface ProbeCheck {
 
 /** Long enough to stop a health poll from billing a search on every hit. */
 const PROBE_TTL_MS = 60_000;
+const PROBE_NAMES = ["llm", "firecrawl", "tavily"] as const;
 const probeMemo = new Map<string, { at: number; check: ProbeCheck }>();
+const inflight = new Map<string, Promise<ProbeCheck>>();
+let probeFlight: Promise<unknown> | null = null;
 
 export function clearProbeCache(): void {
   probeMemo.clear();
+  inflight.clear();
+  probeFlight = null;
+}
+
+/** True when every provider check is still inside the short probe memo. */
+export function probeMemoFresh(now: number): boolean {
+  return PROBE_NAMES.every((name) => {
+    const hit = probeMemo.get(name);
+    return Boolean(hit && now - hit.at < PROBE_TTL_MS);
+  });
+}
+
+/**
+ * One paid probe at a time in this isolate. The promise is published before
+ * the work awaits, so a second caller joins it instead of starting another.
+ */
+export function coalesceProbe<T>(run: () => Promise<T>): Promise<T> {
+  if (probeFlight) return probeFlight as Promise<T>;
+  let resolveFlight: (value: T) => void = () => undefined;
+  let rejectFlight: (error: unknown) => void = () => undefined;
+  const settle = new Promise<T>((resolve, reject) => {
+    resolveFlight = resolve;
+    rejectFlight = reject;
+  });
+  probeFlight = settle;
+  run().then(
+    (value) => resolveFlight(value),
+    (error: unknown) => rejectFlight(error),
+  );
+  void settle.finally(() => {
+    if (probeFlight === settle) probeFlight = null;
+  });
+  return settle;
 }
 
 export async function probeUpstreams(
@@ -31,14 +67,15 @@ export async function probeUpstreams(
   now = Date.now(),
 ): Promise<{ llm: ProbeCheck; firecrawl: ProbeCheck; tavily: ProbeCheck }> {
   const [llm, firecrawl, tavily] = await Promise.all([
-    probeLlm(env, fetchImpl),
+    probeLlm(env, fetchImpl, now),
     probeFirecrawl(env, fetchImpl, now),
     probeTavily(env, fetchImpl, now),
   ]);
   return { llm, firecrawl, tavily };
 }
 
-async function probeLlm(env: Env, fetchImpl: typeof fetch): Promise<ProbeCheck> {
+async function probeLlm(env: Env, fetchImpl: typeof fetch, now: number): Promise<ProbeCheck> {
+  return cachedProbe("llm", now, async () => {
   const apiKey = env.OPENAI_API_KEY?.trim() ?? "";
   if (!apiKey) return { ok: false, status: null, error: "llm: OPENAI_API_KEY is not configured" };
   const messages: ChatMessage[] = [
@@ -91,12 +128,13 @@ async function probeLlm(env: Env, fetchImpl: typeof fetch): Promise<ProbeCheck> 
   } catch (error) {
     return asCheck("llm", error);
   }
+  });
 }
 
 async function probeFirecrawl(env: Env, fetchImpl: typeof fetch, now: number): Promise<ProbeCheck> {
-  const apiKey = env.FIRECRAWL_API_KEY?.trim() ?? "";
-  if (!apiKey) return { ok: false, status: null, error: "firecrawl: FIRECRAWL_API_KEY is not configured" };
   return cachedProbe("firecrawl", now, async () => {
+    const apiKey = env.FIRECRAWL_API_KEY?.trim() ?? "";
+    if (!apiKey) return { ok: false, status: null, error: "firecrawl: FIRECRAWL_API_KEY is not configured" };
     try {
       await searchWeb({
         apiKey,
@@ -114,9 +152,9 @@ async function probeFirecrawl(env: Env, fetchImpl: typeof fetch, now: number): P
 }
 
 async function probeTavily(env: Env, fetchImpl: typeof fetch, now: number): Promise<ProbeCheck> {
-  const apiKey = env.TAVILY_API_KEY?.trim() ?? "";
-  if (!apiKey) return { ok: false, status: null, error: "tavily: TAVILY_API_KEY is not configured" };
   return cachedProbe("tavily", now, async () => {
+    const apiKey = env.TAVILY_API_KEY?.trim() ?? "";
+    if (!apiKey) return { ok: false, status: null, error: "tavily: TAVILY_API_KEY is not configured" };
     try {
       await searchTavily({
         apiKey,
@@ -141,9 +179,18 @@ async function cachedProbe(
 ): Promise<ProbeCheck> {
   const hit = probeMemo.get(name);
   if (hit && now - hit.at < PROBE_TTL_MS) return hit.check;
-  const check = await load();
-  probeMemo.set(name, { at: now, check });
-  return check;
+  const pending = inflight.get(name);
+  if (pending) return pending;
+  const work = load()
+    .then((check) => {
+      probeMemo.set(name, { at: now, check });
+      return check;
+    })
+    .finally(() => {
+      if (inflight.get(name) === work) inflight.delete(name);
+    });
+  inflight.set(name, work);
+  return work;
 }
 
 function withCreditReason(check: ProbeCheck, error: unknown): ProbeCheck {

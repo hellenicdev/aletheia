@@ -10,8 +10,8 @@ export function scoreBand(overall: number, provisional: boolean): ScoreBand {
   return "high";
 }
 
-export function shareMessage(template: string, score: number, band: string): string {
-  return template.replaceAll("{score}", String(score)).replaceAll("{band}", band);
+export function shareMessage(template: string, score: number, band: string, checked = ""): string {
+  return `${template.replaceAll("{score}", String(score)).replaceAll("{band}", band)}${checked}`;
 }
 
 export interface SharePage {
