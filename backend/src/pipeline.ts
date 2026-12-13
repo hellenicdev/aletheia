@@ -1276,7 +1276,15 @@ async function segmentArticle(options: {
     }
   }
   for (const draft of drafts) {
-    draft.claimType = reconcileClaimType(draft.text, draft.claimType);
+    const model = draft.claimType;
+    draft.claimType = reconcileClaimType(draft.text, model, (info) => {
+      logEvent("claim_type_disagreement", {
+        model: info.model,
+        local: info.local,
+        kept: info.kept,
+        chars: draft.text.length,
+      });
+    });
   }
   return { segments: drafts, detectedLanguage: detected, truncated, genre, ignoredLines: filtered.ignored };
 }

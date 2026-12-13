@@ -6,9 +6,12 @@ const FACTUAL_FIGURE = /\b(?:1[89]|20)\d{2}\b|\d+(?:[.,]\d+)?\s*(?:%|€|\$|£)/
 const DATE_FILLER =
   /\b(?:check|look at|mark) the calendar\b|\bit is (?:now |already )?(?:19|20)\d{2}\b|\bthe year is (?:19|20)\d{2}\b|\bas of (?:19|20)\d{2}\b|ημερολόγι\p{L}*|είναι(?:\s+\p{L}+){0,2}\s+(?:το\s+)?(?:19|20)\d{2}/iu;
 const RHETORICAL =
-  /\bwithout (?:a )?doubt\b|\bundoubtedly\b|\bbreathtaking\b|\bmost\b.{0,80}\bever\b|\b(?:fuck(?:ing)?|shit(?:ty)?|bastards?|pricks?|snivel(?:ing|ling)?|assholes?)\b|\bχωρίς αμφιβολία\b|\bαναμφίβολα\b|\bσυγκλονιστικ|\b(?:γαμ\p{L}*|σκατ\p{L}*|μαλακ\p{L}*)/iu;
+  /(?<![\p{L}\p{N}_])without (?:a )?doubt(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])undoubtedly(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])breathtaking(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:fuck(?:ing)?|shit(?:ty)?|bastards?|pricks?|snivel(?:ing|ling)?|assholes?)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])χωρίς αμφιβολία(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])αναμφίβολα(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])συγκλονιστικ|(?<![\p{L}\p{N}_])(?:γαμ\p{L}*|σκατ\p{L}*|μαλακ\p{L}*)/iu;
 const OPINION =
-  /\b(?:i think|i believe|in my (?:view|opinion)|we should|they should|it seems to me|willingness to|ought to|deserves?|failure of|debilitating|it(?:'s| is) time to|the right thing|dump(?:ed|ing)? a|at a time of weakness)\b|\b(?:νομίζω|πιστεύω|θεωρώ|οφείλ\p{L}*)\b|κατά τη γνώμη|θα έπρεπε|είναι καιρός/iu;
+  /(?<![\p{L}\p{N}_])(?:i think|i believe|in my (?:view|opinion)|we should|they should|it seems to me|willingness to|ought to|deserves?|debilitating|it(?:'s| is) time to|the right thing|dump(?:ed|ing)? a|at a time of weakness)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:νομίζω|πιστεύω|θεωρώ|οφείλ\p{L}*)(?![\p{L}\p{N}_])|κατά τη γνώμη|θα έπρεπε|είναι καιρός/iu;
+/** First-person judgement. Broad cues such as "failure of" or "deserves" do not override the model. */
+const OPINION_PRECISE =
+  /(?<![\p{L}\p{N}_])(?:i think|i believe|in my (?:view|opinion)|we should|they should|it seems to me|ought to|it(?:'s| is) time to)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:νομίζω|πιστεύω|θεωρώ)(?![\p{L}\p{N}_])|κατά τη γνώμη|θα έπρεπε|είναι καιρός/iu;
 
 /**
  * Used only when the model did not classify a sentence. Factual anchors win
@@ -25,7 +28,15 @@ export function isAttributedClaim(text: string): boolean {
   return Boolean(quoted && quoted[1].length >= value.length * 0.45);
 }
 
-const AGE_ANECDOTE = /\b\d{1,2}[-\s]?year[-\s]?old\b|\b\d{1,2}\s*(?:ετών|χρονών)\b/iu;
+const AGE_ANECDOTE =
+  /(?<![\p{L}\p{N}_])\d{1,2}[-\s]?year[-\s]?old(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])\d{1,2}\s*(?:ετών|χρονών)(?![\p{L}\p{N}_])|\d{1,2}χρον/iu;
+const PUBLIC_EVENT =
+  /(?<![\p{L}\p{N}_])(?:shot dead|was killed|were killed|found dead|died|convicted|sentenced to|found guilty|pleaded guilty|nobel)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:police|court|prosecutor)(?![\p{L}\p{N}_]).{0,70}(?<![\p{L}\p{N}_])(?:said|announced|arrested|charged|shot|killed)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:shot|killed|arrested|charged|announced)(?![\p{L}\p{N}_]).{0,70}(?<![\p{L}\p{N}_])(?:police|court|prosecutor)(?![\p{L}\p{N}_])|νόμπελ|βραβείο|σκοτώθηκ|πυροβολήθηκε|πέθανε|δολοφονήθηκ|καταδίκ|φυλακίστ|αστυνομ\p{L}*.{0,70}(?:ανακοίνωσ|συνέλαβ|πυροβόλ)|(?:ανακοίνωσ|συνέλαβ|πυροβόλ)\p{L}*.{0,50}αστυνομ/iu;
+
+/** An award, a conviction, a death, or an institutional action stays checkable at any age. */
+export function isPublicEvent(text: string): boolean {
+  return PUBLIC_EVENT.test(text);
+}
 const AGE_AT = /\bat\s+\d{1,2}\b(?!\s*(?:%|percent|per cent))/i;
 const AGE_PRONOUN = /\b(?:she|he|they|her|his|hers)\b/i;
 const AGE_RANGE = /\b(?:she|he)\b[^.]{0,80}\bage range\b|\bage range\b[^.]{0,80}\b(?:she|he)\b/i;
@@ -53,7 +64,7 @@ function isPublicRole(text: string): boolean {
  */
 export function isPersonalAccount(text: string): boolean {
   const value = text.replace(/\s+/g, " ").trim();
-  if (isPublicRole(value)) return false;
+  if (isPublicEvent(value) || isPublicRole(value)) return false;
   if (AGE_ANECDOTE.test(value)) return true;
   if (AGE_AT.test(value) && AGE_PRONOUN.test(value)) return true;
   if (AGE_RANGE.test(value)) return true;
@@ -109,15 +120,46 @@ export function inferClaimType(text: string): ClaimType {
   return "checkable_factual";
 }
 
-/** Keep a local opinion or insult label when the model treated it as a fact. */
-export function reconcileClaimType(text: string, model: ClaimType): ClaimType {
-  if (isDateFiller(text)) return "rhetorical";
-  if (isPersonalAccount(text)) return "personal";
-  if (isPublicRole(text) && model === "personal") return "checkable_factual";
-  if (isAttributedClaim(text) && model === "opinion") return "checkable_factual";
+export interface ClaimTypeDisagreement {
+  model: ClaimType;
+  local: ClaimType;
+  kept: ClaimType;
+}
+
+/**
+ * The model's label wins. A local regex overrides it only when the pattern is
+ * precise: a calendar aside, a private anecdote, a first-person judgement, or
+ * an insult. Awards, convictions, deaths, and institutional actions stay
+ * checkable even when the sentence names an age.
+ */
+export function reconcileClaimType(
+  text: string,
+  model: ClaimType,
+  onDisagreement?: (info: ClaimTypeDisagreement) => void,
+): ClaimType {
   const local = inferClaimType(text);
-  if (local === "rhetorical" || local === "opinion") return local;
-  if (local === "mixed" && model === "checkable_factual") return "mixed";
+  const kept = reconciled(text, model);
+  if (local !== model) onDisagreement?.({ model, local, kept });
+  return kept;
+}
+
+function reconciled(text: string, model: ClaimType): ClaimType {
+  const value = text.replace(/\s+/g, " ").trim();
+  if (isDateFiller(value)) return "rhetorical";
+  if (isPublicEvent(value)) {
+    if (OPINION_PRECISE.test(value) && !isAttributedClaim(value)) {
+      return FACTUAL.test(value) || FACTUAL_FIGURE.test(value) ? "mixed" : "opinion";
+    }
+    if (model === "personal") return "checkable_factual";
+    return model;
+  }
+  if (isPersonalAccount(value)) return "personal";
+  if (isPublicRole(value) && model === "personal") return "checkable_factual";
+  if (isAttributedClaim(value) && model === "opinion") return "checkable_factual";
+  if (RHETORICAL.test(value) && !isAttributedClaim(value) && model === "checkable_factual") return "rhetorical";
+  if (OPINION_PRECISE.test(value) && !isAttributedClaim(value) && model === "checkable_factual") {
+    return FACTUAL.test(value) || FACTUAL_FIGURE.test(value) ? "mixed" : "opinion";
+  }
   return model;
 }
 

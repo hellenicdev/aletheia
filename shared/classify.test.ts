@@ -102,6 +102,42 @@ describe("inferClaimType", () => {
       'The firm said an engineer\'s laptop had been compromised, "our subsequent investigation has uncovered additional points of breach".';
     expect(isPersonalAccount(laptop)).toBe(false);
   });
+
+  it("keeps awards, deaths, and institutional actions checkable, in English and Greek", () => {
+    const cases = [
+      "A 17-year-old was shot dead by police in Nanterre.",
+      "Ένας 17χρονος σκοτώθηκε από πυρά αστυνομικών στη Ναντέρ.",
+      "A 26-year-old man won the Nobel Prize in Physics in 2025.",
+      "Ένας 26χρονος κέρδισε το βραβείο Νόμπελ Φυσικής το 2025.",
+      "The court convicted a 19-year-old of the robbery on Friday.",
+      "Το δικαστήριο καταδίκασε έναν 19χρονο για τη ληστεία την Παρασκευή.",
+    ];
+    for (const sentence of cases) {
+      expect(isPersonalAccount(sentence)).toBe(false);
+      expect(inferClaimType(sentence)).toBe("checkable_factual");
+      expect(reconcileClaimType(sentence, "personal")).toBe("checkable_factual");
+      expect(reconcileClaimType(sentence, "checkable_factual")).toBe("checkable_factual");
+    }
+  });
+
+  it("does not let a loose regex override the model, and logs the disagreement", () => {
+    const storm = "Meteorologists called it the most intense storm ever recorded in the Atlantic.";
+    const greekStorm = "Οι μετεωρολόγοι την είπαν την πιο έντονη καταιγίδα που έχει καταγραφεί ποτέ.";
+    const valve = "Engineers blamed the failure of a valve for the blackout.";
+    const greekValve = "Οι μηχανικοί απέδωσαν το μπλακ άουτ στην αστοχία μιας βαλβίδας.";
+    const notes: { model: string; local: string; kept: string }[] = [];
+    const hear = (info: { model: string; local: string; kept: string }) => notes.push(info);
+    for (const sentence of [storm, greekStorm, valve, greekValve]) {
+      expect(reconcileClaimType(sentence, "checkable_factual", hear)).toBe("checkable_factual");
+    }
+    expect(reconcileClaimType("I think the fee doubled in 2024.", "checkable_factual")).toBe("mixed");
+    expect(reconcileClaimType("Πιστεύω ότι το τέλος έπρεπε να μείνει σταθερό.", "checkable_factual")).toBe(
+      "opinion",
+    );
+    const quote = "\"I've been vaping for two years,\" said Maria, a teacher from Leeds.";
+    expect(reconcileClaimType(quote, "checkable_factual", hear)).toBe("personal");
+    expect(notes.some((note) => note.model === "checkable_factual" && note.kept === "personal")).toBe(true);
+  });
 });
 
 describe("opinion section cues", () => {
