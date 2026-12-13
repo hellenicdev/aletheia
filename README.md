@@ -130,7 +130,7 @@ The site is a static Vite build. It is served at `https://hellenicdev.eu/alethei
 2. Under **Build and deployment**, set **Source** to **GitHub Actions**.
 3. Merge to `main`. `.github/workflows/pages.yml` builds `dist/` and deploys it.
 
-The browser origins are `https://hellenicdev.eu` and `https://hellenicdev.github.io` (no path). Both are on the worker’s allow list. Add any other origin to `ALLOWED_ORIGINS` before you use it. Requests with a different `Origin` header are rejected. `http://localhost:5173` and `http://127.0.0.1:5173` stay allowed for local development.
+The browser origins are `https://hellenicdev.eu` and `https://hellenicdev.github.io` (no path). CORS and `POST /api/analyze` use the same `ALLOWED_ORIGINS` list. Add any other origin there before you use it. A request whose `Origin` is not on that list is rejected, including an analysis from a host that was only named in the README. `http://localhost:5173` and `http://127.0.0.1:5173` stay allowed because they are on the list, not because every localhost port is.
 
 If the repository name changes, update `PAGES_BASE` in the workflow to `/<repo>/`.
 

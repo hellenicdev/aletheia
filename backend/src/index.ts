@@ -6,7 +6,7 @@ import { PIPELINE_VERSION } from "./version";
 import { errorFields, logEvent } from "./log";
 import { searchReport } from "./searchReport";
 import { resolveConfig, type Env } from "./config";
-import { corsHeaders, jsonResponse } from "./cors";
+import { corsHeaders, jsonResponse, originAllowed } from "./cors";
 import { HttpError } from "./errors";
 import { LIMITS, allowRequest, type RateState } from "./limits";
 import { probeUpstreams } from "./probe";
@@ -81,7 +81,7 @@ export async function handleRequest(
 
   const origin = request.headers.get("Origin");
   const cors = corsHeaders(origin, config.allowedOrigins);
-  if (origin && !config.allowedOrigins.includes(origin) && !localhostOrigin(origin)) {
+  if (origin && !originAllowed(origin, config.allowedOrigins)) {
     return jsonResponse({ error: "Origin not allowed." }, 403, cors);
   }
   if (request.method === "OPTIONS") {
@@ -138,7 +138,7 @@ export async function handleRequest(
     return jsonResponse({ error: "Use POST." }, 405, cors);
   }
 
-  if (!analyzeOriginAllowed(origin)) {
+  if (!originAllowed(origin, config.allowedOrigins)) {
     return jsonResponse({ error: "Origin not allowed." }, 403, cors);
   }
 
@@ -452,7 +452,7 @@ async function handleRemaining(
   deps: HandlerDeps,
 ): Promise<Response> {
   const origin = request.headers.get("Origin");
-  if (!analyzeOriginAllowed(origin)) {
+  if (!originAllowed(origin, resolveConfig(env).allowedOrigins)) {
     return jsonResponse({ error: "Origin not allowed." }, 403, cors);
   }
   const declared = Number(request.headers.get("content-length") || "0");
@@ -805,22 +805,6 @@ function errorEvent(
   if (error.extraction) event.extraction = error.extraction;
   if (error.reason) event.reason = error.reason;
   return event;
-}
-
-function localhostOrigin(origin: string): boolean {
-  try {
-    const url = new URL(origin);
-    if (url.protocol !== "http:") return false;
-    return url.hostname === "localhost" || url.hostname === "127.0.0.1";
-  } catch {
-    return false;
-  }
-}
-
-function analyzeOriginAllowed(origin: string | null): boolean {
-  if (!origin) return false;
-  if (origin === "https://hellenicdev.eu" || origin === "https://www.hellenicdev.eu") return true;
-  return localhostOrigin(origin);
 }
 
 function rejectInput(input: AnalyzeInput): { status: number; error: string } | null {

@@ -1,6 +1,11 @@
+/** True when the request Origin is one of the configured allow-list entries. */
+export function originAllowed(origin: string | null, allowed: readonly string[]): boolean {
+  return Boolean(origin) && allowed.includes(origin);
+}
+
 export function corsHeaders(origin: string | null, allowed: string[]): Headers {
   const headers = new Headers({ "Cache-Control": "no-store" });
-  if (origin && allowed.includes(origin)) {
+  if (originAllowed(origin, allowed)) {
     headers.set("Access-Control-Allow-Origin", origin);
     headers.set("Vary", "Origin");
     headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");

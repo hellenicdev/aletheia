@@ -297,8 +297,36 @@ describe("analyze guards", () => {
     expect(scheme.status).toBe(400);
     const long = await handleRequest(post({ text: "a".repeat(LIMITS.maxArticleChars + 1) }), env, { gate, now });
     expect(long.status).toBe(413);
-    const foreign = await handleRequest(post({ text: "a".repeat(80) }, "https://hellenicdev.github.io"), env, { gate, now });
+    const pages = await handleRequest(
+      new Request("https://worker.test/api/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://hellenicdev.github.io", "CF-Connecting-IP": "203.0.113.8" },
+        body: "not-json",
+      }),
+      env,
+      { gate, now },
+    );
+    expect(pages.status).toBe(400);
+    const remaining = await handleRequest(
+      new Request("https://worker.test/api/analyze/remaining", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://hellenicdev.github.io" },
+        body: "not-json",
+      }),
+      env,
+      { gate, now },
+    );
+    expect(remaining.status).toBe(400);
+    const dropped = await handleRequest(
+      post({ text: "a".repeat(80) }, "https://hellenicdev.github.io"),
+      { ...env, ALLOWED_ORIGINS: "https://hellenicdev.eu" },
+      { gate, now },
+    );
+    expect(dropped.status).toBe(403);
+    const foreign = await handleRequest(post({ text: "a".repeat(80) }, "https://evil.example"), env, { gate, now });
     expect(foreign.status).toBe(403);
+    const oddPort = await handleRequest(post({ text: "a".repeat(80) }, "http://localhost:9999"), env, { gate, now });
+    expect(oddPort.status).toBe(403);
     const missing = await handleRequest(
       new Request("https://worker.test/api/analyze", {
         method: "POST",
