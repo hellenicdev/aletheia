@@ -16,8 +16,9 @@ import { searchReport } from "./searchReport";
 import { resolveConfig, type Env } from "./config";
 import { corsHeaders, jsonResponse, originAllowed } from "./cors";
 import { HttpError } from "./errors";
-import { LIMITS, allowRequest, type RateState } from "./limits";
-import { probeUpstreams } from "./probe";
+import { LIMITS, type RateState } from "./limits";
+import { coalesceProbe, probeMemoFresh, probeUpstreams } from "./probe";
+import { HEALTH_PROBE_HEADER, secretMatches } from "./secretMatch";
 import { analyze, checkRemainingClaims, type AnalyzeInput } from "./pipeline";
 import {
   bindDurableCaches,
@@ -127,15 +128,7 @@ export async function handleRequest(
     if (url.searchParams.get("probe") !== "1") {
       return jsonResponse({ ok: true, ...base }, 200, cors);
     }
-    const rate = deps.rate ?? isolateRate;
-    const now = deps.now ?? Date.now;
-    if (!allowRequest(rate, `${clientKey(request)}:probe`, now(), 10, config.rateWindowMs)) {
-      return jsonResponse({ error: "Too many health probes from this network. Try again shortly." }, 429, cors);
-    }
-    const probe = await probeUpstreams(env, resolveFetch(deps.fetchImpl), deps.now?.());
-    const limiter = await probeDurableObjects(env);
-    const searchUp = probe.firecrawl.ok || probe.tavily.ok;
-    return jsonResponse({ ok: probe.llm.ok && searchUp, ...base, probe: { ...probe, limiter } }, 200, cors);
+    return handleHealthProbe(request, env, deps, cors, base);
   }
 
   if (request.method === "GET" && path === "/api/cached") {
@@ -265,6 +258,100 @@ export async function handleRequest(
     onResult: (result) => rememberAnalysis(deps, analysisCache, input, lang, result),
   });
 }
+type HealthBase = Record<string, unknown>;
+
+async function handleHealthProbe(
+  request: Request,
+  env: Env,
+  deps: HandlerDeps,
+  cors: Headers,
+  base: HealthBase,
+): Promise<Response> {
+  const secret = env.HEALTH_PROBE_SECRET?.trim() ?? "";
+  if (!secret) {
+    return jsonResponse({ error: "Paid health probes are disabled." }, 404, cors);
+  }
+  const provided = request.headers.get(HEALTH_PROBE_HEADER) ?? "";
+  if (!(await secretMatches(provided, secret))) {
+    return jsonResponse({ error: "Probe authentication failed." }, 401, cors);
+  }
+  const now = deps.now ?? Date.now;
+  if (probeMemoFresh(now())) {
+    return jsonResponse(await probeReport(env, deps, base, now()), 200, cors);
+  }
+  const report = await coalesceProbe(() => runGatedProbe(request, env, deps, base));
+  return jsonResponse(report.body, report.status, cors, report.headers);
+}
+
+async function probeReport(
+  env: Env,
+  deps: HandlerDeps,
+  base: HealthBase,
+  nowMs: number,
+): Promise<HealthBase> {
+  const probe = await probeUpstreams(env, resolveFetch(deps.fetchImpl), nowMs);
+  const limiter = await probeDurableObjects(env);
+  const searchUp = probe.firecrawl.ok || probe.tavily.ok;
+  return { ok: probe.llm.ok && searchUp, ...base, probe: { ...probe, limiter } };
+}
+
+async function runGatedProbe(
+  request: Request,
+  env: Env,
+  deps: HandlerDeps,
+  base: HealthBase,
+): Promise<{ status: number; body: unknown; headers?: Record<string, string> }> {
+  if (!limiterReady(env, deps.gate)) {
+    return { status: 503, body: { error: limitStoreMessage("en"), code: "limiter_unavailable" } };
+  }
+  const now = deps.now ?? Date.now;
+  const key = clientKey(request);
+  const gate = resolveGate(env, deps.gate);
+  const dailyCreditCap = positiveCap(env.TAVILY_DAILY_CREDITS, TAVILY_DAILY_CREDITS);
+  const monthlyCreditCap = positiveCap(env.TAVILY_MONTHLY_CREDITS, TAVILY_MONTHLY_CREDITS);
+  const held = await holdVisitor(gate, key, now, "en", new Headers(), env, dailyCreditCap, monthlyCreditCap);
+  if (held instanceof Response) return responseParts(held);
+  let releaseSlot = true;
+  try {
+    if (env.TAVILY_API_KEY?.trim() && gate.charge) {
+      const decision = await gate.charge({
+        now: held.reservedAt,
+        credits: TAVILY_CREDITS_PER_CALL,
+        dailyCreditCap,
+        monthlyCreditCap,
+      });
+      if (!decision.ok) {
+        releaseSlot = false;
+        await revertReservation(gate, key, held.reservedAt);
+        const seconds = Math.max(1, Math.ceil(decision.retryAfter));
+        return {
+          status: 429,
+          body: { error: rateLimitMessage(decision.code, seconds, "en"), code: decision.code, retryAfter: seconds },
+          headers: { "Retry-After": String(seconds) },
+        };
+      }
+    }
+    return { status: 200, body: await probeReport(env, deps, base, now()) };
+  } finally {
+    if (releaseSlot) {
+      await Promise.resolve(gate.release(key, now())).catch((error) => {
+        logEvent("limiter_release_failed", errorFields(error));
+      });
+    }
+  }
+}
+
+async function responseParts(
+  response: Response,
+): Promise<{ status: number; body: unknown; headers?: Record<string, string> }> {
+  const retry = response.headers.get("Retry-After");
+  return {
+    status: response.status,
+    body: await response.json(),
+    headers: retry ? { "Retry-After": retry } : undefined,
+  };
+}
+
 interface StreamTools {
   send: (event: string, data: unknown) => void;
   signal: AbortSignal;

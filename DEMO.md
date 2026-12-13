@@ -10,7 +10,7 @@ Nothing below calls search unless the step says **spends credits**.
 curl -sS https://aletheia.hellenicdev.workers.dev/api/health
 ```
 
-Do not add `?probe=1`. A probe calls the model and both search providers.
+Do not add `?probe=1` unless `HEALTH_PROBE_SECRET` is set and you send it in the `X-Aletheia-Probe` header. A probe calls the model and both search providers, and it spends one Tavily credit when that key is set.
 
 Expect:
 

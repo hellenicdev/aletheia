@@ -683,8 +683,11 @@ describe("analyze guards", () => {
 
     const { IP_LIMITER, TAVILY_CREDITS } = durableNamespaces();
     const PIPELINE_CACHE = singleNamespace(new PipelineCache({ storage: sqliteStore() }));
-    const probed = await handleRequest(new Request("https://worker.test/api/health?probe=1"), {
+    const probed = await handleRequest(new Request("https://worker.test/api/health?probe=1", {
+      headers: { "X-Aletheia-Probe": "probe-test-secret" },
+    }), {
       OPENAI_API_KEY: "test-key",
+      HEALTH_PROBE_SECRET: "probe-test-secret",
       IP_LIMITER,
       TAVILY_CREDITS,
       PIPELINE_CACHE,
