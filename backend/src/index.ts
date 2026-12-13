@@ -1,4 +1,5 @@
 import { isRecord } from "../../shared/json";
+import { encodeSseEvent } from "../../shared/sse";
 import { LABELS, type EvidenceMode, type Label } from "../../shared/labels";
 import type { AnalysisResult, ArticlePreview, SegmentResult, StageName } from "../../shared/types";
 import { cacheApiAnalysisCache, storeAnalysis, type AnalysisCache } from "./analysisCache";
@@ -270,7 +271,7 @@ function streamAnalysis(
       const send = (event: string, data: unknown) => {
         if (closed) return;
         try {
-          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+          controller.enqueue(encoder.encode(encodeSseEvent(event, data)));
         } catch {
           /* The client is already gone. finish still clears the timers. */
         }
@@ -297,9 +298,7 @@ function streamAnalysis(
             terminal = true;
             try {
               controller.enqueue(
-                encoder.encode(
-                  `event: error\ndata: ${JSON.stringify({ message: interruptedMessage, code: "interrupted" })}\n\n`,
-                ),
+                encoder.encode(encodeSseEvent("error", { message: interruptedMessage, code: "interrupted" })),
               );
             } catch {
               /* The client is already gone. */
@@ -846,7 +845,7 @@ function streamResponse(
   const encoder = new TextEncoder();
   const chunks: string[] = [];
   write((event, data) => {
-    chunks.push(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    chunks.push(encodeSseEvent(event, data));
   });
   const headers = new Headers(cors);
   headers.set("Content-Type", "text/event-stream; charset=utf-8");

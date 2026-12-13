@@ -1,3 +1,4 @@
+import { parseSseBlock } from "../shared/sse";
 import type { AnalysisResult, ArticlePreview, StageEvent } from "../shared/types";
 import { BACKEND_URL } from "./config";
 
@@ -134,7 +135,7 @@ async function readAnalysisStream(
       const parts = buffer.split("\n\n");
       buffer = parts.pop() ?? "";
       for (const part of parts) {
-        const parsed = parseEvent(part);
+        const parsed = parseSseBlock(part);
         if (!parsed) continue;
         if (parsed.event === "stage") onStage(parsed.data as StageEvent);
         if (parsed.event === "preview") onPreview?.(parsed.data as ArticlePreview);
@@ -175,17 +176,6 @@ function readWithStall(
   return Promise.race([reader.read(), stalled]).finally(() => {
     if (timer) clearTimeout(timer);
   });
-}
-
-function parseEvent(block: string): { event: string; data: unknown } | null {
-  const event = block.match(/^event: (.+)$/m)?.[1]?.trim();
-  const data = block.match(/^data: (.+)$/m)?.[1];
-  if (!event || !data) return null;
-  try {
-    return { event, data: JSON.parse(data) };
-  } catch {
-    return null;
-  }
 }
 
 function trimSlash(url: string): string {

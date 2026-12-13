@@ -94,6 +94,47 @@ describe("analyzeArticle stall watchdog", () => {
     expect(result.claimsVerified).toBe(1);
     expect(result.score.verdict).toBe("1 of 1");
   });
+
+  it("keeps a Word line separator inside the report", async () => {
+    const encoder = new TextEncoder();
+    const title = "Pasted\u2028from\u2029Word";
+    const payload = {
+      article: { title, text: title, sourceDomain: null, sourceUrl: null, publishedAt: null, detectedLanguage: "en" },
+      segments: [],
+      score: { overall: 10, verdict: "shown", counts: {} },
+    };
+    const raw = `event: result\ndata: ${JSON.stringify(payload)}\n\n`;
+    expect(raw).toContain("\u2028");
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(raw));
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } })),
+    );
+    const result = await analyzeArticle({ text: "x".repeat(80), uiLanguage: "en" }, () => {});
+    expect(result.article.title).toBe(title);
+  });
+
+  it("surfaces a data field that is not JSON", async () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode("event: result\ndata: {not json\n\n"));
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } })),
+    );
+    await expect(analyzeArticle({ text: "x".repeat(80), uiLanguage: "en" }, () => {})).rejects.toThrow(
+      /could not be read/,
+    );
+  });
 });
 
 describe("check remaining claims", () => {
