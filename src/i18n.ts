@@ -37,7 +37,7 @@ const en = {
   evidenceNa: "Not a checkable factual claim",
   howTitle: "How a score is built",
   howBody:
-    "Aletheia splits the article into sentences, classifies each one, and checks the most specific factual claims against live search. A page that only repeats the article does not count. Unchecked claims pull factual accuracy toward uncertain, and low coverage caps the score. Satire and known unreliable outlets are capped as well. The gauge weights factual accuracy (58%), sourcing (16%), tone (12%), and logical consistency (14%). This is an aid to reading, not a ruling.",
+    "Aletheia splits the article into sentences, classifies each one, and checks the most specific factual claims against live search. A page that only repeats the article does not count. The gauge is an accuracy score: factual accuracy (72%), sourcing (16%), and logical consistency (12%) when that check finished. Tone is shown separately and is not part of the number. A key claim with no confirmed or refuted source shows “cannot assess” instead of a number. Satire and known unreliable outlets are capped. This is an aid to reading, not a ruling.",
   disclaimer: "Aletheia assists a reading. It is not a final verdict on the world.",
   sampleBanner: "Sample report. These labels are fixture data for the interface, not a live audit.",
   truncated: "Lower-priority sentences were left out so the check could focus on the strongest claims.",
@@ -54,6 +54,7 @@ const en = {
   searchOutageFailed:
     "Live web search is unavailable (search failed); results are based on model knowledge only",
   provisional: "provisional",
+  cannotAssess: "cannot assess",
   satireBanner: "This outlet is known satire. The score is capped and its own page is not treated as proof.",
   lowCredBanner: "This outlet is associated with unreliable or conspiratorial claims. The score is capped.",
   extracted: "Extracted text",
@@ -172,6 +173,9 @@ const en = {
   bandMid: "Mixed",
   bandLow: "Low",
   bandProvisional: "Provisional",
+  bandCannot: "Cannot assess",
+  shareTextCannot: "Aletheia cannot assess this article",
+  dependenceNote: "Possible dependence: the wording overlaps this article. Similarity alone is not treated as a copy.",
   reportReady: "Report ready",
   sortLabel: "Sort",
   sortReading: "Reading order",
@@ -216,7 +220,7 @@ const el: Record<keyof typeof en, string> = {
   evidenceNa: "Δεν είναι ελέγξιμος πραγματολογικός ισχυρισμός",
   howTitle: "Πώς βγαίνει η βαθμολογία",
   howBody:
-    "Η Αλήθεια χωρίζει το άρθρο σε προτάσεις, τις ταξινομεί και ελέγχει τους πιο συγκεκριμένους ισχυρισμούς με ζωντανή αναζήτηση. Σελίδα που απλώς επαναλαμβάνει το άρθρο δεν μετρά. Οι ανεξέλεγκτοι ισχυρισμοί τραβούν την ακρίβεια προς την αβεβαιότητα και η χαμηλή κάλυψη περιορίζει τη βαθμολογία. Η σάτιρα και γνωστές αναξιόπιστες πηγές περιορίζονται επίσης. Ο δείκτης σταθμίζει ακρίβεια (58%), τεκμηρίωση (16%), ύφος (12%) και λογική συνέπεια (14%). Είναι βοήθημα ανάγνωσης, όχι απόφαση.",
+    "Η Αλήθεια χωρίζει το άρθρο σε προτάσεις, τις ταξινομεί και ελέγχει τους πιο συγκεκριμένους ισχυρισμούς με ζωντανή αναζήτηση. Σελίδα που απλώς επαναλαμβάνει το άρθρο δεν μετρά. Ο δείκτης είναι βαθμός ακρίβειας: πραγματολογική ακρίβεια (72%), τεκμηρίωση (16%) και λογική συνέπεια (12%) όταν ο έλεγχος ολοκληρώθηκε. Το ύφος εμφανίζεται χωριστά και δεν μπαίνει στον αριθμό. Ισχυρισμός τίτλου ή εισαγωγής χωρίς επιβεβαίωση ή διάψευση δείχνει «δεν αξιολογείται» αντί για αριθμό. Η σάτιρα και γνωστές αναξιόπιστες πηγές περιορίζονται. Είναι βοήθημα ανάγνωσης, όχι απόφαση.",
   disclaimer: "Η Αλήθεια βοηθά την ανάγνωση. Δεν είναι τελική ετυμηγορία για τον κόσμο.",
   sampleBanner: "Δείγμα αναφοράς. Οι ετικέτες είναι δεδομένα επίδειξης, όχι ζωντανός έλεγχος.",
   truncated: "Προτάσεις χαμηλότερης προτεραιότητας έμειναν έξω, ώστε ο έλεγχος να εστιάσει στους ισχυρότερους ισχυρισμούς.",
@@ -233,6 +237,7 @@ const el: Record<keyof typeof en, string> = {
   searchOutageFailed:
     "Η ζωντανή αναζήτηση δεν είναι διαθέσιμη (η αναζήτηση απέτυχε)· τα αποτελέσματα στηρίζονται μόνο στη γνώση του μοντέλου.",
   provisional: "προσωρινό",
+  cannotAssess: "δεν αξιολογείται",
   satireBanner: "Η πηγή είναι γνωστή σάτιρα. Η βαθμολογία έχει όριο και η ίδια η σελίδα δεν μετρά ως απόδειξη.",
   lowCredBanner: "Η πηγή συνδέεται με αναξιόπιστους ή συνωμοσιολογικούς ισχυρισμούς. Η βαθμολογία έχει όριο.",
   extracted: "Εξαγμένο κείμενο",
@@ -351,6 +356,9 @@ const el: Record<keyof typeof en, string> = {
   bandMid: "Μεικτή",
   bandLow: "Χαμηλή",
   bandProvisional: "Προσωρινή",
+  bandCannot: "Χωρίς αξιολόγηση",
+  shareTextCannot: "Η Αλήθεια δεν μπορεί να αξιολογήσει αυτό το άρθρο",
+  dependenceNote: "Πιθανή εξάρτηση: η διατύπωση μοιάζει με το άρθρο. Η ομοιότητα από μόνη της δεν μετρά ως αντίγραφο.",
   reportReady: "Η αναφορά είναι έτοιμη",
   sortLabel: "Ταξινόμηση",
   sortReading: "Σειρά ανάγνωσης",

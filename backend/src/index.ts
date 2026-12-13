@@ -785,8 +785,9 @@ function emptyScore(segments: SegmentResult[]): AnalysisResult["score"] {
     factualBasis: "uncertain",
     sourcing: null,
     toneNeutrality: null,
-    logicalConsistency: 100,
-    overall: 0,
+    logicalConsistency: null,
+    overall: null,
+    assessment: "cannot-assess",
     verdict: "",
     counts,
   };

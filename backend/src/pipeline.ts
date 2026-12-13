@@ -24,7 +24,7 @@ import {
   rhetoricalExplanation,
   unverifiableExplanation,
 } from "../../shared/messages";
-import { claimImportance, compareClaims, pinHeadlineFirst, tokenOverlap } from "../../shared/rank";
+import { claimImportance, compareClaims, isHeadlineText, pinHeadlineFirst, tokenOverlap } from "../../shared/rank";
 import { evidenceSourceRank, outletFromDomain, resolveOutlet } from "../../shared/reputation";
 import { deterministicQuery, queryLanguage, stabilizeQuery, withoutOutletName } from "../../shared/query";
 import { aggregateScore, coverageOf, isProvisionalScore } from "../../shared/score";
@@ -629,6 +629,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
   if (searchProvider === "tavily" && searchErrors === 0) providerReason = null;
   let contradictions: Contradiction[] = [];
   let consistencyFailed = false;
+  let consistencyChecked = false;
   const skipConsistency = providerReason !== null && evidenceBacked === 0;
   const consistencyCandidates = ordered.filter((segment) => isConsistencyClaim(segment.label)).length;
   if (!signal.aborted && consistencyMs >= 200 && budget.canSpend(1) && !skipConsistency) {
@@ -650,13 +651,18 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
       );
       contradictions = found.contradictions;
       consistencyFailed = found.failed;
+      consistencyChecked = !found.failed;
     } catch (error) {
       remember(warnings, error, "llm");
       contradictions = [];
       consistencyFailed = consistencyCandidates >= 2;
+      consistencyChecked = false;
     }
-  } else if (!skipConsistency && consistencyCandidates >= 2) {
+  } else if (consistencyCandidates >= 2) {
     consistencyFailed = true;
+    consistencyChecked = false;
+  } else {
+    consistencyChecked = true;
   }
   tick();
 
@@ -675,10 +681,9 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
       if (segment.sources.length === 0 && segment.confidence > 0.4) segment.confidence = 0.4;
     }
   }
-  const scoredSegments = ordered.map((segment) => ({
-    label: segment.label,
-    confidence: segment.confidence,
-    hasValidSource: segment.sources.length > 0,
+  const scoredSegments = scoreSegments(ordered, ingested.title, (segment, index) => {
+    return draftById.get(segment.id)?.importance ?? claimImportance(segment.text, ingested.title, index);
+  }, (segment) => ({
     tone: blendTone(segment.text, rhetoricOf(segment.label, draftById.get(segment.id)?.claimType)),
     inCoverage: segment.label !== "Not checked" && !overBudget.has(segment.id) && !creditSkipped.has(segment.id),
     countsAsGap: overBudget.has(segment.id) || creditSkipped.has(segment.id),
@@ -692,8 +697,9 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
   const provisional = isProvisionalScore({
     searchEnabled,
     searchState: searchStatus.state,
-    claimsCovered,
+    claimsVerified,
     claimsTotal,
+    uncheckedMaterial: coverage.unchecked,
   });
   const outlet = resolveOutlet({
     domain: ingested.sourceDomain,
@@ -712,6 +718,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
     claimsTotal,
     provisional,
     confidentSatire: outletFromDomain(ingested.sourceDomain) === "satire",
+    consistencyChecked,
   });
   stage("score", "done");
 
@@ -733,7 +740,8 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
     claimsVerified,
     claimsCovered,
     claimsTotal,
-    provisional,
+    // Both faded numbers and cannot-assess are non-final for older clients.
+    provisional: score.assessment !== "final",
     meta: {
       searchEnabled,
       searchDegraded,
@@ -1008,6 +1016,7 @@ export async function checkRemainingClaims(
     stage("score", "start");
     let contradictions = prior.contradictions ?? [];
     let consistencyFailed = prior.meta.consistencyFailed === true;
+    let consistencyChecked = !consistencyFailed;
     const consistencyMs = Math.min(8_000, deadline - Date.now() - 500);
     const consistencyCandidates = segments.filter((segment) => isConsistencyClaim(segment.label)).length;
     if (!signal.aborted && consistencyMs >= 200 && budget.canSpend(1)) {
@@ -1022,18 +1031,23 @@ export async function checkRemainingClaims(
         timeoutMs: consistencyMs,
         signal,
       });
-      if (found.failed) consistencyFailed = true;
-      else {
+      if (found.failed) {
+        consistencyFailed = true;
+        consistencyChecked = false;
+      } else {
         contradictions = found.contradictions;
         consistencyFailed = false;
+        consistencyChecked = true;
       }
     } else if (consistencyCandidates >= 2) {
       consistencyFailed = true;
+      consistencyChecked = false;
+    } else {
+      consistencyChecked = true;
     }
-    const scored = segments.map((segment) => ({
-      label: segment.label,
-      confidence: segment.confidence,
-      hasValidSource: segment.sources.length > 0,
+    const scored = scoreSegments(segments, prior.article.title, (segment, index) => {
+      return claimImportance(segment.text, prior.article.title, index);
+    }, (segment) => ({
       tone: blendTone(segment.text, rhetoricOf(segment.label, inferClaimType(segment.text))),
       inCoverage: segment.label !== "Not checked",
       countsAsGap: segment.label === "Not checked",
@@ -1046,8 +1060,9 @@ export async function checkRemainingClaims(
     const provisional = isProvisionalScore({
       searchEnabled: true,
       searchState: searchStatus.state,
-      claimsCovered: coverage.covered,
+      claimsVerified: coverage.verified,
       claimsTotal: coverage.total,
+      uncheckedMaterial: coverage.unchecked,
     });
     const score = aggregateScore(scored, {
       contradictionCount: contradictions.length,
@@ -1061,6 +1076,7 @@ export async function checkRemainingClaims(
       claimsTotal: coverage.total,
       provisional,
       confidentSatire: outletFromDomain(prior.article.sourceDomain) === "satire",
+      consistencyChecked,
     });
     stage("score", "done");
     return {
@@ -1072,7 +1088,7 @@ export async function checkRemainingClaims(
       claimsVerified: coverage.verified,
       claimsCovered: coverage.covered,
       claimsTotal: coverage.total,
-      provisional,
+      provisional: score.assessment !== "final",
       meta: {
         ...prior.meta,
         searchEnabled: true,
@@ -1680,10 +1696,42 @@ function validateContradictions(data: unknown, uiLanguage: UiLanguage): Contradi
   });
 }
 
+const SCORABLE_LABELS = new Set(["True", "False", "Misleading", "Unverifiable", "Not checked"]);
+
+function scoreSegments(
+  ordered: SegmentResult[],
+  title: string | null,
+  importanceFor: (segment: SegmentResult, index: number) => number,
+  flags: (segment: SegmentResult) => {
+    tone: number;
+    inCoverage: boolean;
+    countsAsGap: boolean;
+    countsTowardScore: boolean;
+    modelKnowledge: boolean;
+  },
+) {
+  const leadIds = new Set(
+    ordered
+      .filter((segment) => SCORABLE_LABELS.has(segment.label))
+      .sort((a, b) => a.start - b.start)
+      .slice(0, 1)
+      .map((segment) => segment.id),
+  );
+  return ordered.map((segment, index) => ({
+    label: segment.label,
+    confidence: segment.confidence,
+    hasValidSource: segment.sources.length > 0,
+    importance: importanceFor(segment, index),
+    keyClaim: leadIds.has(segment.id) || isHeadlineText(segment.text, title),
+    ...flags(segment),
+  }));
+}
+
 function finishSegment(
   segment: DraftSegment,
   result: Pick<SegmentResult, "label" | "confidence" | "explanation" | "sources" | "evidenceMode"> & {
     unverifiableReason?: UnverifiableReason | null;
+    possibleDependence?: boolean;
   },
 ): SegmentResult {
   return {
@@ -1697,6 +1745,7 @@ function finishSegment(
     sources: result.sources,
     evidenceMode: result.evidenceMode,
     unverifiableReason: result.label === "Unverifiable" ? (result.unverifiableReason ?? "model_unverifiable") : null,
+    ...(result.possibleDependence ? { possibleDependence: true } : {}),
   };
 }
 

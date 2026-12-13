@@ -32,6 +32,8 @@ export interface AppliedEvidence {
   sources: SourceCitation[];
   evidenceMode: EvidenceMode;
   unverifiableReason: UnverifiableReason | null;
+  /** Set when a kept page overlaps this article but is not a known republication. */
+  possibleDependence?: boolean;
 }
 
 const DECIDED = new Set<Label>(["True", "False", "Misleading"]);
@@ -118,22 +120,18 @@ export function isSyndicatedCopy(
   const surface = `${title} ${snippet}`;
   if (creditsForeignWire(surface, item.url)) return true;
   if (articleIsAp(articleDomain, articleTitle, articleText) && AP_CREDIT.test(surface)) return true;
-  const ours = (articleTitle ?? "").replace(/\s+/g, " ").trim();
   const lead = articleText.replace(/\s+/g, " ").trim().slice(0, 500);
-  if (nearlyIdenticalTitle(ours, title)) return true;
-  // A one-sentence paste has no surrounding article to reprint. A page that
-  // restates that sentence is the evidence, not a syndicated copy.
+  // A matching headline is only a possible dependence. A verbatim stretch of
+  // this article, or a long paraphrase of its lead, is a republication.
+  // A one-sentence paste has no surrounding article to reprint.
   if (!articleIsTheClaim(articleText, claimText)) {
-    if (nearCopy(ours, snippet, 24, 40)) return true;
-    if (looseReprint(ours, snippet)) return true;
-    if (nearCopy(lead, title, 40, 24)) return true;
-    if (looseReprint(lead, title)) return true;
     if (snippet.length >= 48 && lead.length >= 48) {
-      const window = snippet.slice(0, 64).toLowerCase();
-      if (lead.toLowerCase().includes(window.slice(0, 48))) return true;
+      const window = snippet.slice(0, 48).toLowerCase();
+      const claimNorm = claimText.toLowerCase();
+      const quotesOnlyTheClaim = claimNorm.length >= 48 && claimNorm.includes(window);
+      if (lead.toLowerCase().includes(window) && !quotesOnlyTheClaim) return true;
     }
-    if (nearCopy(lead, snippet, 40, 40)) return true;
-    if (looseReprint(lead, snippet)) return true;
+    if (rewordedBody(lead, snippet, claimText)) return true;
     if (repeatsArticle(snippet, articleText, 8, claimText)) return true;
     if (repeatsArticle(title, articleText, 8, claimText)) return true;
   }
@@ -147,7 +145,63 @@ export function isSyndicatedCopy(
     return true;
   }
   if (creditsSharedAgency(surface, articleDomain, articleText)) return true;
+  if (sameByline(articleText, surface)) return true;
   return false;
+}
+
+/**
+ * Headline and lead overlap that is not, by itself, a republication.
+ * Two newsrooms can print the same headline. The caller keeps the page and
+ * records the flag. A wire credit, a sister domain, a shared byline, or a
+ * verbatim stretch is decided in isSyndicatedCopy and is not returned here.
+ */
+export function possibleTextDependence(
+  item: { url?: string; title?: string; snippet?: string },
+  articleTitle: string | null,
+  articleText: string,
+  claimText = "",
+): boolean {
+  if (isSyndicatedCopy(item, articleTitle, articleText, undefined, claimText)) return false;
+  const title = (item.title ?? "").replace(/\s+/g, " ").trim();
+  const snippet = (item.snippet ?? "").replace(/\s+/g, " ").trim();
+  const ours = (articleTitle ?? "").replace(/\s+/g, " ").trim();
+  const lead = articleText.replace(/\s+/g, " ").trim().slice(0, 500);
+  if (nearlyIdenticalTitle(ours, title)) return true;
+  if (nearCopy(ours, title, 24, 24)) return true;
+  if (looseReprint(ours, title)) return true;
+  if (nearCopy(lead, title, 40, 24)) return true;
+  if (looseReprint(lead, title)) return true;
+  if (nearCopy(ours, snippet, 24, 40)) return true;
+  if (looseReprint(ours, snippet)) return true;
+  if (lead.length >= 80 && snippet.length >= 80) {
+    const overlap = Math.min(tokenOverlap(lead, snippet), tokenOverlap(snippet, lead));
+    if (overlap >= 0.35 && overlap < 0.55) return true;
+  }
+  return false;
+}
+
+/** A rewritten paragraph of this article, not a shared headline. */
+function rewordedBody(lead: string, snippet: string, claimText = ""): boolean {
+  if (lead.length < 80 || snippet.length < 80) return false;
+  const claim = claimText.replace(/\s+/g, " ").trim().toLowerCase();
+  const snippetNorm = snippet.replace(/\s+/g, " ").trim().toLowerCase();
+  if (claim.length >= 40 && (claim.includes(snippetNorm) || snippetNorm.includes(claim))) return false;
+  const overlap = Math.min(tokenOverlap(lead, snippet), tokenOverlap(snippet, lead));
+  return overlap >= 0.55;
+}
+
+function bylineName(text: string): string | null {
+  const match =
+    text.match(/(?:^|[^\p{L}])by\s+([\p{Lu}][\p{L}'’-]{2,}(?:\s+[\p{Lu}][\p{L}'’-]{2,})?)/iu) ??
+    text.match(/γράφει\s+(?:ο|η)\s+([\p{Lu}][\p{L}'’-]{2,}(?:\s+[\p{Lu}][\p{L}'’-]{2,})?)/u);
+  return match?.[1]?.toLowerCase() ?? null;
+}
+
+/** The same author byline on another domain is the author's own copy, not a second source. */
+function sameByline(articleText: string, surface: string): boolean {
+  const author = bylineName(articleText.slice(0, 600));
+  if (!author) return false;
+  return bylineName(surface) === author;
 }
 
 const SYNDICATOR_HOSTS = ["mymotherlode.com", "alfavita.gr", "liberal.gr"];
@@ -365,7 +419,7 @@ const WORD_NUMBER: Record<string, string> = {
 };
 
 const NEGATION =
-  /(?<![\p{L}\p{N}_])(?:not|no|never|denied|denies|incorrect|wrong|false|instead|rather|wasn't|isn't|aren't|didn't|don't|cannot|can't|without|unlike|δεν|όχι|αντί|ούτε)(?![\p{L}\p{N}_])/iu;
+  /(?<![\p{L}\p{N}_])(?:not|no|never|denied|denies|incorrect|wrong|false|unrelated|instead|rather|wasn't|isn't|aren't|didn't|don't|cannot|can't|without|unlike|δεν|όχι|αντί|ούτε|ψευδ\p{L}*)(?![\p{L}\p{N}_])/iu;
 
 function tokenOverlaps(token: string, others: Set<string>): boolean {
   if (others.has(token)) return true;
@@ -552,12 +606,10 @@ export function missingSpecificDetail(
 ): boolean {
   const surface = sources.map((source) => `${source.title ?? ""} ${source.snippet ?? ""}`).join("\n");
   const surfaceQty = quantityTokens(surface);
-  const rateBacked = isStatisticalClaim(claim) && /(?:%|percent|per cent)/i.test(surface);
-  if (!rateBacked) {
-    for (const quantity of coreQuantityTokens(claim)) {
-      if (!surfaceQty.has(quantity)) return true;
-    }
-  }
+  const missingCore = [...coreQuantityTokens(claim)].some((quantity) => !surfaceQty.has(quantity));
+  // A percentage supports an absolute count only when the page also states the
+  // population it was taken from and the product matches the claim.
+  if (missingCore && !rateSupportsCount(claim, surface)) return true;
   if (contradictedCore(claim, surface)) return true;
   const surfaceLower = surface.toLowerCase();
   for (const match of claim.matchAll(MATERIAL_CONDITION)) {
@@ -649,6 +701,38 @@ function coreQuantityTokens(claim: string): Set<string> {
   return cores;
 }
 
+function magnitudeNumber(text: string): number | null {
+  const match = text.match(/(\d+(?:[.,]\d+)?)\s*(billion|million|thousand|δισ\p{L}*|εκατομμ\p{L}*|χιλιάδ\p{L}*)/iu);
+  if (!match) return null;
+  const value = Number(match[1].replace(",", "."));
+  if (!Number.isFinite(value)) return null;
+  const unit = match[2].toLowerCase();
+  const scale =
+    unit.startsWith("billion") || unit.startsWith("δισ")
+      ? 1_000_000_000
+      : unit.startsWith("thousand") || unit.startsWith("χιλ")
+        ? 1_000
+        : 1_000_000;
+  return value * scale;
+}
+
+function percentNumber(text: string): number | null {
+  const match = text.match(/(\d+(?:[.,]\d+)?)\s*(?:%|percent|per cent)/i);
+  if (!match) return null;
+  const value = Number(match[1].replace(",", "."));
+  return Number.isFinite(value) ? value : null;
+}
+
+/** A rate supports a count only when the page cites the population and the product matches. */
+function rateSupportsCount(claim: string, surface: string): boolean {
+  const count = magnitudeNumber(claim);
+  const rate = percentNumber(surface);
+  const population = magnitudeNumber(surface);
+  if (count == null || rate == null || population == null || count <= 0 || population <= 0) return false;
+  const ratio = (population * (rate / 100)) / count;
+  return ratio >= 0.85 && ratio <= 1.15;
+}
+
 function contradictedCore(claim: string, surface: string): boolean {
   const claimLower = claim.toLowerCase();
   const surfaceLower = surface.toLowerCase();
@@ -664,14 +748,94 @@ function contradictedCore(claim: string, surface: string): boolean {
   return false;
 }
 
-function spanContradicts(claim: string, span: string): boolean {
-  if (NEGATION.test(span)) return true;
-  const claimQuantities = quantityTokens(claim);
-  if (claimQuantities.size === 0) return false;
-  for (const quantity of quantityTokens(span)) {
-    if (!claimQuantities.has(quantity)) return true;
+const PREDICATE_STOP = new Set([
+  "about", "after", "again", "being", "could", "would", "should", "there", "their", "these", "those",
+  "other", "which", "while", "where", "people", "adults", "million", "billion", "thousand", "percent",
+  "report", "reports", "reported", "according", "condition", "during", "before", "under", "between",
+  "είναι", "αυτό", "αυτή", "αυτο", "που", "για", "από", "στον", "στην", "τους", "τις", "των",
+]);
+
+function predicateTokens(text: string): Set<string> {
+  return new Set(
+    text
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, " ")
+      .split(/\s+/)
+      .filter((token) => token.length >= 5 && !PREDICATE_STOP.has(token) && !/^\d+$/.test(token)),
+  );
+}
+
+function sharesPredicate(claim: string, span: string): boolean {
+  const claimTokens = predicateTokens(claim);
+  const spanTokens = predicateTokens(span);
+  for (const token of claimTokens) {
+    if (spanTokens.has(token)) return true;
+    for (const other of spanTokens) {
+      if (token.length >= 5 && other.length >= 5 && (token.startsWith(other) || other.startsWith(token))) return true;
+    }
   }
   return false;
+}
+
+type QuantityUnit = "percent" | "magnitude" | "distance" | "duration" | "year" | "tally" | "count";
+
+function quantityUnit(text: string, span: QuantitySpan): QuantityUnit {
+  if (isYearToken(span.token)) return "year";
+  const window = nearby(text, span.index, 16, span.raw.length + 24);
+  if (/(?:%|percent|per cent)/i.test(window)) return "percent";
+  if (/(?:million|billion|thousand|εκατομμ|δισ|χιλιάδ)/i.test(window)) return "magnitude";
+  if (/(?:miles?|kilomet|χλμ)/i.test(window)) return "distance";
+  if (/(?:minutes?|hours?|λεπτ)/i.test(window)) return "duration";
+  if (new RegExp(`(?:${span.token}|${span.raw})\\s+to\\s+\\d|\\d\\s+to\\s+(?:${span.token}|${span.raw})`, "i").test(text)) {
+    return "tally";
+  }
+  return "count";
+}
+
+function measuredQuantities(text: string): { value: string; unit: QuantityUnit }[] {
+  return quantitySpans(text).map((span) => ({ value: span.token, unit: quantityUnit(text, span) }));
+}
+
+function negationTargetsClaim(claim: string, span: string): boolean {
+  if (!NEGATION.test(span)) return false;
+  const needles = [...predicateTokens(claim), ...quantityTokens(claim)];
+  const lower = span.toLowerCase();
+  const flags = new RegExp(NEGATION.source, "giu");
+  for (const match of lower.matchAll(flags)) {
+    const at = match.index ?? 0;
+    const window = lower.slice(Math.max(0, at - 40), at + match[0].length + 48);
+    if (needles.some((needle) => window.includes(needle.toLowerCase()))) return true;
+  }
+  return false;
+}
+
+/**
+ * A quoted span contradicts the claim only when it is about the same predicate
+ * and the same unit. A different number in another unit, or a bare negation
+ * about something else, does not. When both sides name a year and the years
+ * differ, only the year itself can contradict; a different tally in another
+ * year is a different event.
+ */
+function spanContradicts(claim: string, span: string): boolean {
+  if (!sharesPredicate(claim, span)) return false;
+  const claimQ = measuredQuantities(claim);
+  const spanQ = measuredQuantities(span);
+  const claimYears = new Set(claimQ.filter((item) => item.unit === "year").map((item) => item.value));
+  const spanYears = new Set(spanQ.filter((item) => item.unit === "year").map((item) => item.value));
+  const yearsDiffer =
+    claimYears.size > 0 && spanYears.size > 0 && ![...claimYears].some((year) => spanYears.has(year));
+  let yearMismatch = false;
+  let otherMismatch = false;
+  for (const left of claimQ) {
+    for (const right of spanQ) {
+      if (left.unit !== right.unit || left.value === right.value) continue;
+      if (left.unit === "year") yearMismatch = true;
+      else otherMismatch = true;
+    }
+  }
+  if (yearsDiffer) return yearMismatch && !otherMismatch;
+  if (otherMismatch || yearMismatch) return true;
+  return negationTargetsClaim(claim, span);
 }
 
 /**
@@ -791,18 +955,22 @@ export function applyEvidence(input: {
   const byUrl = new Map(usable.map((item) => [canonicalUrl(item.url), item]));
   const sources: SourceCitation[] = [];
   const seen = new Set<string>();
+  let possibleDependence = false;
   for (const url of input.sourceUrls) {
     const key = canonicalUrl(url);
     const item = byUrl.get(key);
     if (!item || seen.has(key)) continue;
-    const statesCore = isRelevantEvidence(input.claimText, item) && !missingSpecificDetail(input.claimText, [item]);
+    // The model's relevant:false is a veto, including when the page shares words or a rate.
+    if (input.relevance && input.relevance[key] === false) continue;
     if (
-      input.relevance &&
-      input.relevance[key] === false &&
-      !(isStatisticalClaim(input.claimText) && isRelevantEvidence(input.claimText, item)) &&
-      !statesCore
+      possibleTextDependence(
+        item,
+        input.articleTitle ?? null,
+        input.articleText ?? "",
+        input.claimText,
+      )
     ) {
-      continue;
+      possibleDependence = true;
     }
     seen.add(key);
     sources.push({
@@ -894,6 +1062,7 @@ export function applyEvidence(input: {
       sources,
       evidenceMode: "web-search",
       unverifiableReason: "downgraded_missing_detail",
+      ...(possibleDependence ? { possibleDependence: true } : {}),
     };
   }
 
@@ -914,6 +1083,7 @@ export function applyEvidence(input: {
     explanation: input.explanation,
     sources,
     evidenceMode: "web-search",
+    ...(possibleDependence ? { possibleDependence: true } : {}),
     unverifiableReason:
       label === "Unverifiable"
         ? input.evidence.length === 0

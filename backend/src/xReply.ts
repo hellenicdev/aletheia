@@ -124,7 +124,17 @@ function joinReply(summary: string, tail: string): string {
 }
 
 function verdictLine(result: AnalysisResult, lang: "en" | "el"): string {
-  return `${band(result.score.overall, lang)}, ${result.score.overall}/100`;
+  const overall = result.score.overall;
+  const assessment =
+    result.score.assessment ??
+    (overall == null ? "cannot-assess" : result.provisional ? "provisional" : "final");
+  if (assessment === "cannot-assess" || overall == null) {
+    return lang === "el" ? "Δεν μπορεί να αξιολογηθεί" : "Cannot assess";
+  }
+  if (assessment === "provisional") {
+    return lang === "el" ? `Προσωρινό, ${overall}/100` : `Provisional, ${overall}/100`;
+  }
+  return `${band(overall, lang)}, ${overall}/100`;
 }
 
 function band(score: number, lang: "en" | "el"): string {

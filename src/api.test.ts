@@ -56,6 +56,7 @@ describe("analyzeArticle stall watchdog", () => {
         toneNeutrality: 100,
         logicalConsistency: 100,
         overall: 100,
+        assessment: "final",
         verdict: "1 of 1",
         counts: { True: 1, False: 0, Misleading: 0, Unverifiable: 0, "Not checked": 0, Opinion: 0, Personal: 0, Rhetorical: 0 },
       },

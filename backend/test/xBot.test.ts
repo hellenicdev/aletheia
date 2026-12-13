@@ -27,16 +27,26 @@ const ready: Env = {
   TAVILY_API_KEY: "tavily",
 };
 
-function report(overall = 62): AnalysisResult {
+function report(overall: number | null = 62, assessment: AnalysisResult["score"]["assessment"] = "final"): AnalysisResult {
   const counts = Object.fromEntries(LABELS.map((label) => [label, 0])) as AnalysisResult["score"]["counts"];
   counts.True = 5;
   counts.False = 1;
   counts.Opinion = 2;
   return {
-    score: { overall, counts, verdict: "ok", factualAccuracy: 70, factualBasis: "measured", sourcing: 60, toneNeutrality: 80, logicalConsistency: 90 },
+    score: {
+      overall,
+      assessment,
+      counts,
+      verdict: "ok",
+      factualAccuracy: assessment === "final" ? 70 : null,
+      factualBasis: "measured",
+      sourcing: assessment === "final" ? 60 : null,
+      toneNeutrality: 80,
+      logicalConsistency: assessment === "final" ? 90 : null,
+    },
     segments: [],
     degraded: false,
-    provisional: false,
+    provisional: assessment !== "final",
     meta: { searchStatus: { state: "ok", reason: null, provider: "tavily" } },
   } as AnalysisResult;
 }
@@ -132,6 +142,7 @@ describe("reply length", () => {
     const worst = report(100);
     for (const label of LABELS) worst.score.counts[label] = 99;
     worst.degraded = true;
+    worst.score.assessment = "provisional";
     worst.provisional = true;
     worst.meta.searchStatus = { state: "partial", reason: "failed", provider: "tavily" };
     const longUrl = `https://www.example.com/${"a".repeat(180)}?q=${"b".repeat(80)}`;
@@ -146,6 +157,8 @@ describe("reply length", () => {
         optOutFooter(lang),
       ]);
       expect(text).toContain("100/100");
+      expect(lines[0]).toMatch(/Provisional|Προσωρινό/);
+      expect(text).not.toMatch(/Mostly reliable|Κυρίως αξιόπιστο/);
     }
     expect(weightedLength(`see ${longUrl}`)).toBeLessThan(40);
     expect(KOFI_PAGE_URL).toBe("https://ko-fi.com/hellenicdev");
@@ -166,6 +179,17 @@ describe("reply length", () => {
     expect(text.length).toBeLessThan(summary.length);
     expect(weightedLength(stopReply("en"))).toBeLessThanOrEqual(280);
     expect(weightedLength(stopReply("el"))).toBeLessThanOrEqual(280);
+  });
+
+  it("does not endorse a cannot-assess or provisional report", () => {
+    const cannot = formatMentionReply(report(null, "cannot-assess"), "https://example.com/story", "en");
+    expect(cannot.split("\n")[0]).toBe("Cannot assess");
+    expect(cannot).not.toMatch(/\/100|Mostly reliable|Mixed|Weak/);
+    const greek = formatMentionReply(report(null, "cannot-assess"), "https://example.com/story", "el");
+    expect(greek.split("\n")[0]).toBe("Δεν μπορεί να αξιολογηθεί");
+    const provisional = formatMentionReply(report(55, "provisional"), "https://example.com/story", "en");
+    expect(provisional.split("\n")[0]).toBe("Provisional, 55/100");
+    expect(provisional).not.toMatch(/Mostly reliable|Mixed|Weak/);
   });
 
   it("leaves Not checked claims out of the reply", () => {

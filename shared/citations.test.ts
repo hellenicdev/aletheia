@@ -8,6 +8,7 @@ import {
   isStatisticalClaim,
   isSyndicatedCopy,
   isWireCopy,
+  possibleTextDependence,
 } from "./citations";
 
 const minutes = {
@@ -173,6 +174,16 @@ describe("wire reprints and entity match", () => {
         titled,
         "An original report about the rescue and the crew that stayed out overnight.",
       ),
+    ).toBe(false);
+    expect(
+      possibleTextDependence(
+        {
+          title: titled,
+          snippet: "Stations carried the same wire story about the rescue.",
+        },
+        titled,
+        "An original report about the rescue and the crew that stayed out overnight.",
+      ),
     ).toBe(true);
     const copy = applyEvidence({
       label: "True",
@@ -225,7 +236,7 @@ describe("wire reprints and entity match", () => {
         "An original report about the rescue and the crew that stayed out overnight.",
         "apnews.com",
       ),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       isSyndicatedCopy(
         {
@@ -334,6 +345,17 @@ describe("wire reprints and entity match", () => {
         originalLede,
         "apnews.com",
       ),
+    ).toBe(false);
+    expect(
+      possibleTextDependence(
+        {
+          url: "https://www.opb.org/article/coast-guard-baja",
+          title: shortened,
+          snippet: "The station posted the story without a byline or wire credit.",
+        },
+        originalTitle,
+        originalLede,
+      ),
     ).toBe(true);
     expect(
       isSyndicatedCopy(
@@ -367,7 +389,17 @@ describe("wire reprints and entity match", () => {
       articleText: originalLede,
     });
     expect(shortenedCopy.label).toBe("Unverifiable");
-    expect(shortenedCopy.sources).toEqual([]);
+    expect(shortenedCopy.possibleDependence).toBe(true);
+    expect(isSyndicatedCopy(
+      {
+        url: "https://www.opb.org/article/coast-guard-baja",
+        title: shortened,
+        snippet: "The station posted the story without a byline or wire credit.",
+      },
+      originalTitle,
+      originalLede,
+      "apnews.com",
+    )).toBe(false);
     expect(
       isSyndicatedCopy(
         { url: "https://example.com/minutes", title: "The council voted 7 to 2.", snippet: "Residents can read the minutes." },
@@ -680,7 +712,7 @@ describe("relevance and contradiction", () => {
     ).toBe(true);
   });
 
-  it("keeps a page the model marked irrelevant when that page states the core fact", () => {
+  it("drops a page the model marked irrelevant even when that page states the core fact", () => {
     const claim = "Emmanuel Macron signed the defence bill.";
     const page = {
       url: "https://www.reuters.com/world/europe/macron-bill",
@@ -698,8 +730,8 @@ describe("relevance and contradiction", () => {
       searchEnabled: true,
       uiLanguage: "en",
     });
-    expect(applied.label).toBe("True");
-    expect(applied.sources).toHaveLength(1);
+    expect(applied.label).toBe("Unverifiable");
+    expect(applied.sources).toHaveLength(0);
   });
 
   it("drops an off-topic page and a page the verifier marked irrelevant", () => {
@@ -737,7 +769,7 @@ describe("relevance and contradiction", () => {
     expect(applied.sources.map((source) => source.url)).toEqual([minutes]);
   });
 
-  it("keeps a rate for the same population even when the verifier marked it irrelevant", () => {
+  it("does not let a rate stand in for a count, and a relevant:false flag is a veto", () => {
     const claim = "4.9 million adults in the UK smoke.";
     const page = {
       url: "https://www.ons.gov.uk/peoplepopulationandcommunity/healthandsocialcare/drugusealcoholandsmoking",
@@ -757,8 +789,49 @@ describe("relevance and contradiction", () => {
       searchEnabled: true,
       uiLanguage: "en",
     });
-    expect(applied.label).toBe("True");
-    expect(applied.sources.map((source) => source.url)).toEqual([page.url]);
+    expect(applied.label).toBe("Unverifiable");
+    expect(applied.sources).toHaveLength(0);
+    const withPopulation = {
+      ...page,
+      snippet: "ONS figures show 9.8% of 50 million adults in the UK smoke.",
+    };
+    const converted = applyEvidence({
+      label: "True",
+      confidence: 0.8,
+      explanation: "9.8% of 50 million adults is 4.9 million.",
+      claimText: claim,
+      sourceUrls: [withPopulation.url],
+      evidence: [withPopulation],
+      relevance: { [canonicalUrl(withPopulation.url)]: true },
+      searchEnabled: true,
+      uiLanguage: "en",
+    });
+    expect(missingSpecificDetail(claim, [withPopulation])).toBe(false);
+    expect(converted.label).toBe("True");
+  });
+
+  it("does not treat a different predicate as a contradiction", () => {
+    const claim = "The council voted 7 to 2.";
+    const quote = "The meeting lasted 90 minutes";
+    const evidence = [
+      {
+        url: "https://example.com/minutes",
+        title: "Council minutes",
+        snippet: "The meeting lasted 90 minutes before the members left.",
+      },
+    ];
+    expect(hasContradictingSpan(claim, `The minutes say "${quote} before the members left."`, evidence)).toBe(false);
+    const applied = applyEvidence({
+      label: "False",
+      confidence: 0.9,
+      explanation: `The minutes say "${quote} before the members left."`,
+      claimText: claim,
+      sourceUrls: [evidence[0].url],
+      evidence,
+      searchEnabled: true,
+      uiLanguage: "en",
+    });
+    expect(applied.label).toBe("Unverifiable");
   });
 
   it("does not mark True when the citation misses the claim's specific condition", () => {
@@ -1014,7 +1087,8 @@ describe("syndicated copies", () => {
       title,
       snippet: claim,
     };
-    expect(isSyndicatedCopy(sameHeadline, title, article, "bbc.com", claim)).toBe(true);
+    expect(isSyndicatedCopy(sameHeadline, title, article, "bbc.com", claim)).toBe(false);
+    expect(possibleTextDependence(sameHeadline, title, article, claim)).toBe(true);
 
     const greekClaim = "Κρυπτονομίσματα όπως η Binance έχασαν 6,3 δισ. δολάρια σε χάκερ.";
     const greekPage = {

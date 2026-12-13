@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { aggregateScore, coverageOf, isProvisionalScore, type ScoreSegment } from "./score";
+import { aggregateScore, coverageOf, isProvisionalScore, PROVISIONAL_COVERAGE, type ScoreSegment } from "./score";
 
 function segment(
   label: ScoreSegment["label"],
@@ -30,7 +30,7 @@ describe("aggregateScore", () => {
       { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
     );
     expect(score.factualAccuracy).toBe(0);
-    expect(score.overall).toBe(14);
+    expect(score.overall).toBe(0);
     expect(score.verdict).toContain("2 of 2");
     expect(score.verdict).toContain("2 false");
   });
@@ -41,7 +41,7 @@ describe("aggregateScore", () => {
       { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
     );
     expect(score.factualAccuracy).toBe(67);
-    expect(score.overall).toBe(67);
+    expect(score.overall).toBe(62);
     expect(score.verdict).toContain("3 of 3");
     expect(score.verdict).toContain("1 false");
   });
@@ -53,7 +53,7 @@ describe("aggregateScore", () => {
     );
     expect(score.factualBasis).toBe("commentary");
     expect(score.factualAccuracy).toBeNull();
-    expect(score.overall).toBe(64);
+    expect(score.overall).toBe(62);
     expect(score.verdict).toContain("opinion or commentary");
   });
 
@@ -93,10 +93,11 @@ describe("aggregateScore", () => {
       { contradictionCount: 0, searchEnabled: true, uiLanguage: "el" },
     );
     expect(score.factualBasis).toBe("uncertain");
-    expect(score.factualAccuracy).toBe(50);
-    expect(score.sourcing).toBe(0);
-    expect(score.overall).toBeLessThan(70);
-    expect(score.overall).toBeGreaterThan(40);
+    expect(score.assessment).toBe("cannot-assess");
+    expect(score.overall).toBeNull();
+    expect(score.factualAccuracy).toBeNull();
+    expect(score.sourcing).toBeNull();
+    expect(score.verdict).toContain("δεν μπορεί να αξιολογηθεί");
     expect(score.verdict).toMatch(/[\u0370-\u03FF]/);
     expect(score.verdict).toContain("0 από 2");
   });
@@ -155,7 +156,7 @@ describe("aggregateScore", () => {
     expect(score.factualAccuracy).toBeNull();
     expect(score.sourcing).toBeNull();
     expect(score.factualBasis).toBe("uncertain");
-    expect(score.overall).toBeGreaterThanOrEqual(55);
+    expect(score.overall).toBe(54);
     expect(score.verdict).toContain(
       "Only 0 of 12 claims could be verified (0 true, 0 false, 0 misleading, 0 unverifiable).",
     );
@@ -246,34 +247,34 @@ describe("aggregateScore", () => {
 
   it("uses one rule for provisional coverage and a search that is not ok", () => {
     expect(
-      isProvisionalScore({ searchEnabled: false, searchState: "ok", claimsCovered: 0, claimsTotal: 2 }),
+      isProvisionalScore({ searchEnabled: false, searchState: "ok", claimsVerified: 0, claimsTotal: 2 }),
     ).toBe(false);
     expect(
-      isProvisionalScore({ searchEnabled: true, searchState: "ok", claimsCovered: 12, claimsTotal: 12 }),
+      isProvisionalScore({ searchEnabled: true, searchState: "ok", claimsVerified: 12, claimsTotal: 12 }),
     ).toBe(false);
     expect(
-      isProvisionalScore({ searchEnabled: true, searchState: "ok", claimsCovered: 6, claimsTotal: 12 }),
+      isProvisionalScore({ searchEnabled: true, searchState: "ok", claimsVerified: 6, claimsTotal: 12 }),
     ).toBe(false);
     expect(
-      isProvisionalScore({ searchEnabled: true, searchState: "ok", claimsCovered: 4, claimsTotal: 9 }),
+      isProvisionalScore({ searchEnabled: true, searchState: "ok", claimsVerified: 4, claimsTotal: 9 }),
     ).toBe(false);
     expect(
-      isProvisionalScore({ searchEnabled: true, searchState: "ok", claimsCovered: 3, claimsTotal: 9 }),
+      isProvisionalScore({ searchEnabled: true, searchState: "ok", claimsVerified: 3, claimsTotal: 9 }),
     ).toBe(true);
     expect(
-      isProvisionalScore({ searchEnabled: true, searchState: "ok", claimsCovered: 1, claimsTotal: 12 }),
+      isProvisionalScore({ searchEnabled: true, searchState: "ok", claimsVerified: 1, claimsTotal: 12 }),
     ).toBe(true);
     expect(
-      isProvisionalScore({ searchEnabled: true, searchState: "partial", claimsCovered: 1, claimsTotal: 12 }),
+      isProvisionalScore({ searchEnabled: true, searchState: "partial", claimsVerified: 1, claimsTotal: 12 }),
     ).toBe(true);
     expect(
-      isProvisionalScore({ searchEnabled: true, searchState: "partial", claimsCovered: 1, claimsTotal: 9 }),
+      isProvisionalScore({ searchEnabled: true, searchState: "partial", claimsVerified: 1, claimsTotal: 9 }),
     ).toBe(true);
     expect(
-      isProvisionalScore({ searchEnabled: true, searchState: "unavailable", claimsCovered: 0, claimsTotal: 12 }),
+      isProvisionalScore({ searchEnabled: true, searchState: "unavailable", claimsVerified: 0, claimsTotal: 12 }),
     ).toBe(true);
     expect(
-      isProvisionalScore({ searchEnabled: true, searchState: "ok", claimsCovered: 0, claimsTotal: 0 }),
+      isProvisionalScore({ searchEnabled: true, searchState: "ok", claimsVerified: 0, claimsTotal: 0 }),
     ).toBe(false);
   });
 
@@ -283,7 +284,8 @@ describe("aggregateScore", () => {
       searchEnabled: true,
       uiLanguage: "en",
     });
-    expect(score.overall).toBe(0);
+    expect(score.overall).toBeNull();
+    expect(score.assessment).toBe("cannot-assess");
     expect(score.counts.True).toBe(0);
   });
 
@@ -344,8 +346,9 @@ describe("aggregateScore", () => {
       [segment("True"), { ...segment("Not checked", 0, false), tone: 0 }],
       { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
     );
-    expect(withSkipped.overall).toBe(checked.overall);
-    expect(withSkipped.factualAccuracy).toBe(checked.factualAccuracy);
+    expect(withSkipped.assessment).toBe("provisional");
+    expect(withSkipped.overall).toBeLessThanOrEqual(70);
+    expect(withSkipped.overall).not.toBe(checked.overall);
     expect(withSkipped.toneNeutrality).toBe(checked.toneNeutrality);
     expect(withSkipped.counts["Not checked"]).toBe(1);
     expect(withSkipped.counts.Unverifiable).toBe(0);
@@ -359,7 +362,8 @@ describe("aggregateScore", () => {
     expect(coverageOf([segment("True"), segment("Not checked", 0, false)])).toEqual({
       verified: 1,
       covered: 1,
-      total: 1,
+      total: 2,
+      unchecked: 1,
     });
   });
 
@@ -371,10 +375,11 @@ describe("aggregateScore", () => {
       ],
       { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
     );
-    expect(checked.overall).toBeGreaterThan(70);
-    expect(checked.verdict).toContain("8 of 8");
+    expect(checked.overall).toBeLessThanOrEqual(70);
+    expect(checked.assessment).toBe("provisional");
+    expect(checked.verdict).toContain("8 of 20");
     expect(checked.verdict).toContain("outside this search");
-    expect(checked.verdict).toContain("do not count");
+    expect(checked.verdict).toContain("count as unknown");
     expect(checked.counts.Unverifiable).toBe(12);
   });
 
@@ -384,7 +389,7 @@ describe("aggregateScore", () => {
       segment("Unverifiable", 0.4, true),
       segment("Unverifiable", 0.3, false),
     ];
-    expect(coverageOf(segments)).toEqual({ verified: 1, covered: 2, total: 3 });
+    expect(coverageOf(segments)).toEqual({ verified: 1, covered: 2, total: 3, unchecked: 0 });
     const score = aggregateScore(segments, {
       contradictionCount: 0,
       searchEnabled: true,
@@ -397,7 +402,7 @@ describe("aggregateScore", () => {
       searchEnabled: true,
       uiLanguage: "en",
     });
-    expect(score.overall).toBeLessThan(dropped.overall);
+    expect(score.overall ?? 0).toBeLessThan(dropped.overall ?? 0);
   });
 
   it("marks a handful of sourced claims provisional when copies stay in the total", () => {
@@ -408,21 +413,20 @@ describe("aggregateScore", () => {
       segment("Unverifiable", 0.8, true),
     ];
     const copies = Array.from({ length: 8 }, () => segment("Unverifiable", 0.35, false));
-    expect(coverageOf([...sourced, ...copies])).toEqual({ verified: 3, covered: 4, total: 12 });
+    expect(coverageOf([...sourced, ...copies])).toEqual({ verified: 3, covered: 4, total: 12, unchecked: 0 });
     expect(
-      isProvisionalScore({ searchEnabled: true, searchState: "ok", claimsCovered: 4, claimsTotal: 12 }),
+      isProvisionalScore({ searchEnabled: true, searchState: "ok", claimsVerified: 4, claimsTotal: 12 }),
     ).toBe(true);
     const score = aggregateScore([...sourced, ...copies], {
       contradictionCount: 0,
       searchEnabled: true,
       uiLanguage: "en",
-      claimsCovered: 4,
-      claimsTotal: 12,
       claimsVerified: 3,
+      claimsTotal: 12,
       provisional: true,
     });
-    expect(score.overall).toBeGreaterThanOrEqual(60);
-    expect(score.overall).toBeLessThanOrEqual(85);
+    expect(score.overall).toBe(58);
+    expect(score.assessment).toBe("provisional");
   });
 
   it("uses singular grammar when one claim was outside the search", () => {
@@ -430,13 +434,13 @@ describe("aggregateScore", () => {
       [segment("True"), { ...segment("Unverifiable", 0.3, false), inCoverage: false }],
       { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
     );
-    expect(score.verdict).toContain("1 further claim was outside this search and does not count");
+    expect(score.verdict).toContain("1 further claim was outside this search and counts as unknown");
     expect(score.verdict).not.toContain("and do not count");
     const greek = aggregateScore(
       [segment("True"), { ...segment("Unverifiable", 0.3, false), inCoverage: false }],
       { contradictionCount: 0, searchEnabled: true, uiLanguage: "el" },
     );
-    expect(greek.verdict).toContain("δεν μετρά");
+    expect(greek.verdict).toContain("μετρά ως άγνωστος");
     expect(greek.verdict).not.toContain("δεν μετρούν");
   });
 
@@ -504,7 +508,7 @@ describe("aggregateScore", () => {
     );
     expect(column.verdict).toContain("mostly opinion");
     expect(column.overall).toBeLessThanOrEqual(65);
-    expect(column.overall).toBeLessThan(news.overall);
+    expect(column.overall ?? 0).toBeLessThan(news.overall ?? 0);
     const greek = aggregateScore(
       [
         ...Array.from({ length: 4 }, () => segment("Opinion", 0.8, false)),
@@ -596,19 +600,19 @@ describe("demo-set reconstructions", () => {
     return { label, confidence: 1, hasValidSource, tone };
   }
 
-  it("scores a news feature with personal accounts in the BBC band and not as mostly opinion", () => {
+  it("does not call a news feature with personal accounts mostly opinion", () => {
     const segments = [
       ...Array.from({ length: 5 }, () => toned("True", 87)),
       ...Array.from({ length: 4 }, () => toned("Unverifiable", 87, false)),
       ...Array.from({ length: 5 }, () => toned("Personal", 87, false)),
     ];
     const tally = coverageOf(segments);
-    expect(tally).toEqual({ verified: 5, covered: 5, total: 9 });
+    expect(tally).toEqual({ verified: 5, covered: 5, total: 9, unchecked: 0 });
     expect(
       isProvisionalScore({
         searchEnabled: true,
         searchState: "ok",
-        claimsCovered: tally.covered,
+        claimsVerified: tally.covered,
         claimsTotal: tally.total,
       }),
     ).toBe(false);
@@ -618,11 +622,10 @@ describe("demo-set reconstructions", () => {
       uiLanguage: "en",
       outlet: "news",
       claimsVerified: tally.verified,
-      claimsCovered: tally.covered,
       claimsTotal: tally.total,
     });
-    expect(score.overall).toBeGreaterThanOrEqual(74);
-    expect(score.overall).toBeLessThanOrEqual(84);
+    expect(score.assessment).toBe("final");
+    expect(score.overall).toBeLessThan(100);
     expect(score.verdict).not.toContain("mostly opinion");
     expect(score.verdict).toContain("5 of 9 claims confirmed or refuted");
     expect(score.verdict).toContain("personal account");
@@ -646,10 +649,10 @@ describe("demo-set reconstructions", () => {
     );
     expect(column.verdict).toContain("mostly opinion");
     expect(column.overall).toBeLessThanOrEqual(65);
-    expect(column.overall).toBeLessThan(news.overall);
+    expect(column.overall ?? 0).toBeLessThan(news.overall ?? 0);
   });
 
-  it("keeps a wire story at 74 or above when a sourced detail stays unverified", () => {
+  it("does not treat unverifiable citations as confirmed coverage", () => {
     const clean = aggregateScore(
       [
         ...Array.from({ length: 4 }, () => toned("True", 94)),
@@ -662,6 +665,7 @@ describe("demo-set reconstructions", () => {
       ...Array.from({ length: 5 }, () => toned("Unverifiable", 94, true)),
     ]);
     expect(tally.covered / tally.total).toBeGreaterThanOrEqual(0.4);
+    expect(tally.verified / tally.total).toBeLessThan(PROVISIONAL_COVERAGE);
     const withDetail = aggregateScore(
       [
         ...Array.from({ length: 3 }, () => toned("True", 94)),
@@ -674,16 +678,15 @@ describe("demo-set reconstructions", () => {
         outlet: "news",
         provisional: false,
         claimsVerified: tally.verified,
-        claimsCovered: tally.covered,
         claimsTotal: tally.total,
       },
     );
-    expect(clean.overall).toBeGreaterThanOrEqual(74);
-    expect(withDetail.overall).toBeGreaterThanOrEqual(74);
+    expect(clean.overall).toBeLessThan(100);
+    expect(withDetail.overall).toBeLessThan(clean.overall ?? 0);
     expect(withDetail.verdict).toContain("3 of 8 claims confirmed or refuted");
   });
 
-  it("scores a Greek news mix at 60 or above and names the misleading count", () => {
+  it("names the misleading count in a Greek news mix", () => {
     const segments = [
       ...Array.from({ length: 5 }, () => toned("True", 87)),
       toned("Misleading", 87),
@@ -696,7 +699,7 @@ describe("demo-set reconstructions", () => {
       isProvisionalScore({
         searchEnabled: true,
         searchState: "ok",
-        claimsCovered: tally.covered,
+        claimsVerified: tally.covered,
         claimsTotal: tally.total,
       }),
     ).toBe(false);
@@ -706,10 +709,9 @@ describe("demo-set reconstructions", () => {
       uiLanguage: "el",
       outlet: "news",
       claimsVerified: tally.verified,
-      claimsCovered: tally.covered,
       claimsTotal: tally.total,
     });
-    expect(score.overall).toBeGreaterThanOrEqual(60);
+    expect(score.overall).toBeLessThan(100);
     expect(score.verdict).toContain("παραπλανητικ");
     expect(score.verdict).toContain(`${tally.verified} από ${tally.total}`);
   });
@@ -745,5 +747,84 @@ describe("demo-set reconstructions", () => {
     );
     expect(column.verdict).toContain("mostly opinion");
     expect(column.overall).toBeLessThanOrEqual(65);
+  });
+});
+
+describe("review examples", () => {
+  it("cannot assess an invented headline that has no source", () => {
+    const score = aggregateScore(
+      [
+        ...Array.from({ length: 11 }, () => segment("True")),
+        { ...segment("Unverifiable", 0.4, false), keyClaim: true },
+      ],
+      { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
+    );
+    expect(score.assessment).toBe("cannot-assess");
+    expect(score.overall).toBeNull();
+    expect(score.verdict).toContain("cannot be assessed");
+    expect(score.toneNeutrality).toBe(100);
+  });
+
+  it("caps a sourced false headline out of the high band", () => {
+    const score = aggregateScore(
+      [
+        ...Array.from({ length: 11 }, () => segment("True")),
+        { ...segment("False"), keyClaim: true },
+      ],
+      { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
+    );
+    expect(score.assessment).toBe("final");
+    expect(score.overall).toBeLessThanOrEqual(44);
+    expect(score.overall).toBe(44);
+  });
+
+  it("keeps an unchecked allegation in the score instead of scoring 100", () => {
+    const score = aggregateScore(
+      [
+        ...Array.from({ length: 12 }, () => segment("True")),
+        { ...segment("Not checked", 0, false), inCoverage: false, countsAsGap: true, countsTowardScore: false },
+      ],
+      { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
+    );
+    expect(score.assessment).toBe("provisional");
+    expect(score.overall).toBeLessThanOrEqual(70);
+    expect(score.overall).not.toBe(100);
+    expect(score.verdict).toContain("not checked");
+  });
+
+  it("cannot assess when every claim is unverifiable, including ones that cite a page", () => {
+    const bare = aggregateScore(
+      Array.from({ length: 12 }, () => segment("Unverifiable", 0.4, false)),
+      { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
+    );
+    const cited = aggregateScore(
+      Array.from({ length: 4 }, () => segment("Unverifiable", 0.8, true)),
+      { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
+    );
+    expect(bare.assessment).toBe("cannot-assess");
+    expect(bare.overall).toBeNull();
+    expect(cited.assessment).toBe("cannot-assess");
+    expect(cited.overall).toBeNull();
+    expect(cited.sourcing).toBeNull();
+  });
+
+  it("reports tone separately and does not score a failed consistency check as 100", () => {
+    const calm = aggregateScore(
+      [segment("True"), segment("Unverifiable", 0.4, false)],
+      { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
+    );
+    const harsh = aggregateScore(
+      [{ ...segment("True"), tone: 20 }, { ...segment("Unverifiable", 0.4, false), tone: 20 }],
+      { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
+    );
+    expect(calm.overall).toBe(harsh.overall);
+    expect(calm.toneNeutrality).toBeGreaterThan(harsh.toneNeutrality ?? 0);
+    const failed = aggregateScore(
+      [segment("True"), segment("Unverifiable", 0.4, false)],
+      { contradictionCount: 0, searchEnabled: true, uiLanguage: "en", consistencyChecked: false },
+    );
+    expect(failed.logicalConsistency).toBeNull();
+    expect(failed.verdict).toContain("did not finish");
+    expect(failed.overall).not.toBe(calm.overall);
   });
 });

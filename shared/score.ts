@@ -2,13 +2,17 @@ import type { Label, UiLanguage } from "./labels";
 import { LABELS } from "./labels";
 import { degradedClaimsSentence } from "./messages";
 import type { OutletKind } from "./reputation";
-import type { ScoreResult, SearchState } from "./types";
+import type { Assessment, ScoreResult, SearchState } from "./types";
 
+/**
+ * Accuracy only. Tone is reported beside the number and is not mixed in.
+ * When the consistency check did not finish, its weight is dropped and the
+ * other two are rescaled.
+ */
 export const WEIGHTS = {
-  factual: 0.58,
+  factual: 0.72,
   sourcing: 0.16,
-  tone: 0.12,
-  consistency: 0.14,
+  consistency: 0.12,
 } as const;
 
 export const FACT_POINTS = {
@@ -37,11 +41,20 @@ const COMMENTARY_FACTUAL = 60;
 /** A thin or failed search is blended toward this prior so one cached hit cannot read as a confident score. */
 const SCORE_PRIOR = NEUTRAL_FACTUAL;
 /**
- * Selected claims with a relevant independent source below this share, or a
- * search that is not ok, make the score provisional. This is the covered count,
- * not the stricter confirmed-or-refuted count in the verdict sentence.
+ * Confirmed or refuted claims below this share of the assessment pool, a search
+ * that is not ok, or any material claim left unchecked, make a number provisional.
+ * Citations on Unverifiable claims do not count.
  */
 export const PROVISIONAL_COVERAGE = 0.4;
+/** Any sourced False stays out of the high band. A False headline or lede is low. */
+const FALSE_BAND_CAP = 74;
+const FALSE_KEY_CAP = 44;
+/** A Not-checked or otherwise unsearched material claim cannot read as a finished high score. */
+const UNCHECKED_CAP = 70;
+/** A large share of unknown claims cannot read as high. */
+const UNKNOWN_SHARE_CAP = 74;
+const UNKNOWN_SHARE_THRESHOLD = 0.25;
+const CHECKABLE = ["True", "False", "Misleading", "Unverifiable"] as const;
 
 export interface ScoreSegment {
   label: Label;
@@ -49,20 +62,28 @@ export interface ScoreSegment {
   hasValidSource: boolean;
   tone?: number;
   /**
+   * From claimImportance. Omitted means an ordinary sentence (weight 1).
+   * Headline and lede claims are also marked keyClaim and weigh at least 6.
+   */
+  importance?: number;
+  /** Headline, or the first checkable claim when it is the lede. */
+  keyClaim?: boolean;
+  /**
    * Unverifiable claims left outside the search budget are still shown, but they
-   * are not part of the coverage ratio. Omitted means the claim was selected.
+   * stay in the score as unknown. Omitted means the claim was selected.
    * A claim whose only evidence is a copy of the article stays in the ratio
    * as uncovered, so a handful of sourced claims cannot score as full coverage.
    */
   inCoverage?: boolean;
   /**
    * An omitted claim that was never selected. False when it was omitted because
-   * the only pages were the article itself. Omitted means it does count as a gap.
+   * the only pages were the article itself. Omitted means it counts as unknown.
    */
   countsAsGap?: boolean;
   /**
    * A claim the run could not finish (budget, deadline, or an error) is shown
-   * as Unverifiable and left out of the score.
+   * as Unverifiable. It stays out of the score unless it is a key claim, which
+   * blocks a number.
    */
   countsTowardScore?: boolean;
   /**
@@ -81,78 +102,119 @@ export interface ScoreOptions {
   degraded?: boolean;
   /**
    * True, False, or Misleading with a relevant source. The verdict sentence
-   * uses this count and says "confirmed or refuted".
+   * and the provisional flag use this count.
    */
   claimsVerified?: number;
   /**
    * Any checkable label with a relevant independent source, Unverifiable included.
-   * The provisional flag and its shrink use this count, not claimsVerified.
+   * Kept for the report. It does not decide the provisional flag or sourcing.
    */
   claimsCovered?: number;
   claimsTotal?: number;
   /**
    * Hide factual and sourcing figures and pull the overall toward a neutral prior.
-   * Set from isProvisionalScore so the flag and the search status stay one rule.
+   * Set from isProvisionalScore. A cannot-assess result ignores it.
    */
   provisional?: boolean;
   /** The article's domain is a known satire outlet, so the lower satire cap applies. */
   confidentSatire?: boolean;
+  /**
+   * False when the contradiction check timed out, failed, or was skipped.
+   * Omitted means the check finished. A failed check is not scored as 100.
+   */
+  consistencyChecked?: boolean;
 }
 
 /**
- * One rule for the provisional flag. Search that is off stays a normal model-only
- * score. A configured search is provisional when it is not ok, or when fewer than
- * 40% of the selected claims are covered. Covered means any label with a relevant
- * independent source, including Unverifiable. The verdict sentence uses the
- * stricter confirmed-or-refuted count instead.
+ * Provisional when search is on and not ok, when confirmed-or-refuted claims
+ * are under 40% of the pool, or when a material claim was left unchecked.
+ * An Unverifiable claim that merely cites a page does not count as verified.
  */
 export function isProvisionalScore(input: {
   searchEnabled: boolean;
   searchState: SearchState;
-  claimsCovered: number;
+  claimsVerified: number;
   claimsTotal: number;
+  uncheckedMaterial?: number;
 }): boolean {
   if (!input.searchEnabled) return false;
   if (input.searchState !== "ok") return true;
+  if ((input.uncheckedMaterial ?? 0) > 0) return true;
   if (input.claimsTotal <= 0) return false;
-  return input.claimsCovered / input.claimsTotal < PROVISIONAL_COVERAGE;
+  return input.claimsVerified / input.claimsTotal < PROVISIONAL_COVERAGE;
+}
+
+/** Importance weight. A headline or lede claim is never lighter than six ordinary sentences. */
+export function claimWeight(segment: ScoreSegment): number {
+  const shifted = Math.max(1, (segment.importance ?? 0) + 1);
+  return segment.keyClaim ? Math.max(6, shifted) : shifted;
+}
+
+function isConfirmed(segment: ScoreSegment): boolean {
+  return (
+    (segment.label === "True" || segment.label === "False" || segment.label === "Misleading") &&
+    segment.hasValidSource &&
+    segment.modelKnowledge !== true &&
+    segment.countsTowardScore !== false
+  );
+}
+
+function isCheckableLabel(label: Label): boolean {
+  return (CHECKABLE as readonly string[]).includes(label);
 }
 
 /**
- * Two coverage counts.
- * `verified` is True, False, or Misleading with a relevant source: the verdict's
- * confirmed-or-refuted count. `covered` is any checkable label with such a source,
- * Unverifiable included: the provisional rule. The total is every selected
- * checkable claim still in coverage, including ones the run did not finish.
- * Personal accounts are not checkable. Echo-only claims stay in the total
- * with no source, so they count as uncovered.
+ * Claims that occupy the accuracy denominator. Not-checked and unsearched
+ * material claims stay here as unknown. A cut-short claim stays out unless
+ * the caller marked it a key claim, which blocks a number separately.
  */
-export function coverageOf(segments: ScoreSegment[]): { verified: number; covered: number; total: number } {
+function inAssessment(segment: ScoreSegment): boolean {
+  if (segment.modelKnowledge) return false;
+  if (segment.label === "Not checked") return segment.countsAsGap !== false;
+  if (segment.countsTowardScore === false) return false;
+  if (!isCheckableLabel(segment.label)) return false;
+  if (segment.inCoverage === false) return segment.countsAsGap !== false;
+  return true;
+}
+
+/**
+ * `verified` is True, False, or Misleading with a relevant source.
+ * `covered` is any checkable label with such a source, Unverifiable included.
+ * `unchecked` is material claims left out of search. They are part of `total`.
+ * Personal accounts are not checkable. A cut-short claim stays in the total
+ * and is not verified, so a short run can still say how much was finished.
+ */
+export function coverageOf(segments: ScoreSegment[]): {
+  verified: number;
+  covered: number;
+  total: number;
+  unchecked: number;
+} {
   let verified = 0;
   let covered = 0;
   let total = 0;
+  let unchecked = 0;
   for (const segment of segments) {
     if (segment.modelKnowledge) continue;
-    if (segment.inCoverage === false) continue;
-    if (
-      segment.label !== "True" &&
-      segment.label !== "False" &&
-      segment.label !== "Misleading" &&
-      segment.label !== "Unverifiable"
-    ) {
+    if (segment.label === "Not checked") {
+      if (segment.countsAsGap === false) continue;
+      total += 1;
+      unchecked += 1;
+      continue;
+    }
+    if (!isCheckableLabel(segment.label)) continue;
+    if (segment.inCoverage === false) {
+      if (segment.countsAsGap === false || segment.countsTowardScore === false) continue;
+      total += 1;
+      unchecked += 1;
       continue;
     }
     total += 1;
-    if (segment.hasValidSource) covered += 1;
     if (segment.countsTowardScore === false) continue;
-    if (
-      (segment.label === "True" || segment.label === "False" || segment.label === "Misleading") &&
-      segment.hasValidSource
-    ) {
-      verified += 1;
-    }
+    if (segment.hasValidSource) covered += 1;
+    if (isConfirmed(segment)) verified += 1;
   }
-  return { verified, covered, total };
+  return { verified, covered, total, unchecked };
 }
 
 export function emptyCounts(): Record<Label, number> {
@@ -168,10 +230,14 @@ export function emptyCounts(): Record<Label, number> {
   };
 }
 
-export function aggregateScore(
-  segments: ScoreSegment[],
-  options: ScoreOptions,
-): ScoreResult {
+function isKeyGap(segment: ScoreSegment): boolean {
+  if (!segment.keyClaim || segment.modelKnowledge) return false;
+  if (segment.label === "Not checked") return segment.countsAsGap !== false;
+  if (!isCheckableLabel(segment.label)) return false;
+  return !isConfirmed(segment);
+}
+
+export function aggregateScore(segments: ScoreSegment[], options: ScoreOptions): ScoreResult {
   const counts = emptyCounts();
   for (const segment of segments) counts[segment.label] += 1;
 
@@ -181,8 +247,9 @@ export function aggregateScore(
       factualBasis: "uncertain",
       sourcing: null,
       toneNeutrality: null,
-      logicalConsistency: 100,
-      overall: 0,
+      logicalConsistency: null,
+      overall: null,
+      assessment: "cannot-assess",
       verdict: options.uiLanguage === "el" ? "Δεν υπάρχει κείμενο προς ανάλυση." : "There is nothing to analyse.",
       counts,
     };
@@ -190,139 +257,144 @@ export function aggregateScore(
 
   const countsInScore = (segment: ScoreSegment) =>
     segment.countsTowardScore !== false && segment.modelKnowledge !== true;
-  const inPool = (segment: ScoreSegment) => segment.inCoverage !== false && countsInScore(segment);
-  const decided = segments.filter(
-    (segment): segment is ScoreSegment & { label: keyof typeof FACT_POINTS } =>
-      (segment.label === "True" ||
-        segment.label === "False" ||
-        segment.label === "Misleading") &&
-      segment.hasValidSource &&
-      inPool(segment),
-  );
+  const pool = segments.filter(inAssessment);
+  const confirmed = pool.filter(isConfirmed);
   const checkable = segments.filter(
-    (segment) =>
-      segment.modelKnowledge !== true &&
-      ["True", "False", "Misleading", "Unverifiable"].includes(segment.label),
+    (segment) => segment.modelKnowledge !== true && isCheckableLabel(segment.label),
   );
-  const coveragePool = checkable.filter((segment) => inPool(segment));
   const outsideSearch = checkable.filter(
-    (segment) => segment.inCoverage === false && segment.countsAsGap !== false,
+    (segment) => segment.inCoverage === false && segment.countsAsGap !== false && segment.countsTowardScore !== false,
   ).length;
   const cutShort = checkable.some((segment) => segment.countsTowardScore === false);
-  const nothingScored = coveragePool.length === 0 && cutShort;
+  const nothingScored = pool.length === 0 && cutShort;
+  const uncheckedMaterial = pool.filter(
+    (segment) => segment.label === "Not checked" || segment.inCoverage === false,
+  ).length;
+  const keyGap = segments.some(isKeyGap);
+  const cannotAssess =
+    options.searchEnabled && (keyGap || (pool.length > 0 && confirmed.length === 0 && !nothingScored));
 
-  let measured: number | null = null;
-  if (decided.length > 0) {
-    let weight = 0;
-    let weighted = 0;
-    for (const segment of decided) {
+  let decidedW = 0;
+  let unknownW = 0;
+  let points = 0;
+  for (const segment of pool) {
+    if (isConfirmed(segment)) {
       const confidence = Math.min(1, Math.max(0.25, segment.confidence));
-      weight += confidence;
-      weighted += confidence * FACT_POINTS[segment.label];
+      const weight = claimWeight(segment) * confidence;
+      decidedW += weight;
+      points += weight * FACT_POINTS[segment.label as keyof typeof FACT_POINTS];
+    } else {
+      unknownW += claimWeight(segment);
     }
-    measured = weighted / weight;
   }
-
-  const coverage = coveragePool.length === 0 ? 1 : decided.length / coveragePool.length;
+  const totalW = decidedW + unknownW;
+  const measured = decidedW > 0 ? points / decidedW : null;
   const factualAccuracy =
     checkable.length === 0 || nothingScored
       ? null
       : round(
-          measured === null ? NEUTRAL_FACTUAL : measured * coverage + NEUTRAL_FACTUAL * (1 - coverage),
+          measured === null || totalW === 0
+            ? NEUTRAL_FACTUAL
+            : (measured * decidedW + NEUTRAL_FACTUAL * unknownW) / totalW,
         );
 
   let sourcing: number | null = null;
-  if (coveragePool.length > 0) {
-    const sourced = coveragePool.filter((segment) => segment.hasValidSource).length;
-    sourcing = round((100 * sourced) / coveragePool.length);
+  if (pool.length > 0) {
+    const sourced = pool.filter(isConfirmed).reduce((sum, segment) => sum + claimWeight(segment), 0);
+    const weight = pool.reduce((sum, segment) => sum + claimWeight(segment), 0);
+    sourcing = weight === 0 ? 0 : round((100 * sourced) / weight);
     if (!options.searchEnabled) sourcing = Math.min(sourcing, SOURCING_CAP_NO_SEARCH);
   }
 
-  const toneSource = segments.filter(
-    (segment) => countsInScore(segment) && segment.label !== "Not checked",
-  );
+  const toneSource = segments.filter((segment) => countsInScore(segment) && segment.label !== "Not checked");
   const tones = (toneSource.length > 0 ? toneSource : segments).map((segment) => segment.tone ?? 100);
   const averageTone = tones.reduce((sum, value) => sum + value, 0) / tones.length;
   const worstTone = Math.min(...tones);
   const toneNeutrality = round(averageTone * 0.7 + worstTone * 0.3);
 
-  const logicalConsistency =
-    segments.length < 2 || options.contradictionCount <= 0
+  const consistencyKnown = options.consistencyChecked !== false;
+  const logicalConsistency = !consistencyKnown
+    ? null
+    : segments.length < 2 || options.contradictionCount <= 0
       ? 100
-      : Math.max(
-          0,
-          100 - Math.min(CONTRADICTION_CAP, options.contradictionCount * CONTRADICTION_PENALTY),
-        );
+      : Math.max(0, 100 - Math.min(CONTRADICTION_CAP, options.contradictionCount * CONTRADICTION_PENALTY));
 
   const outlet = options.outlet ?? "news";
   const satireCap = options.confidentSatire ? CONFIDENT_SATIRE_CAP : SATIRE_CAP;
-  const opinionPiece =
-    !nothingScored && (options.outlet === "opinion" || isMostlyOpinion(counts));
+  const opinionPiece = !nothingScored && (options.outlet === "opinion" || isMostlyOpinion(counts));
   const modelKnowledgeCount = segments.filter((segment) => segment.modelKnowledge).length;
+  const decidedShare = pool.length === 0 ? 1 : confirmed.length / pool.length;
   const factualBasis: ScoreResult["factualBasis"] = nothingScored
     ? "uncertain"
     : checkable.length === 0
       ? modelKnowledgeCount > 0
         ? "uncertain"
         : "commentary"
-      : coverage < 0.6 || decided.length === 0
+      : decidedShare < 0.6 || confirmed.length === 0
         ? "uncertain"
         : "measured";
 
   const factualForMix = factualAccuracy ?? (factualBasis === "commentary" ? COMMENTARY_FACTUAL : NEUTRAL_FACTUAL);
-
-  const base =
-    WEIGHTS.factual * factualForMix +
-    WEIGHTS.sourcing * (sourcing ?? 40) +
-    WEIGHTS.tone * toneNeutrality +
-    WEIGHTS.consistency * logicalConsistency;
+  const sourcingForMix = sourcing ?? 40;
 
   let falseCount = 0;
   let misleadingCount = 0;
-  for (const segment of segments) {
-    if (!countsInScore(segment) || !segment.hasValidSource) continue;
-    if (segment.label === "False") falseCount += 1;
+  let keyFalse = false;
+  for (const segment of pool) {
+    if (!isConfirmed(segment)) continue;
+    if (segment.label === "False") {
+      falseCount += 1;
+      if (segment.keyClaim) keyFalse = true;
+    }
     if (segment.label === "Misleading") misleadingCount += 1;
   }
   const penalty = Math.min(MAX_PENALTY, falseCount * FALSE_PENALTY + misleadingCount * MISLEADING_PENALTY);
+  const unknownShare = totalW === 0 ? 0 : unknownW / totalW;
 
-  let overall = clamp(round(base - penalty), 0, 100);
+  let overall = clamp(round(accuracyOf(factualForMix, sourcingForMix, logicalConsistency) - penalty), 0, 100);
   if (opinionPiece && factualBasis !== "commentary" && outlet !== "satire" && outlet !== "low-credibility") {
-    const opinionBase =
-      0.5 * factualForMix +
-      0.08 * (sourcing ?? 40) +
-      0.3 * toneNeutrality +
-      0.12 * logicalConsistency;
-    overall = Math.min(OPINION_CAP, clamp(round(opinionBase - penalty), 0, 100));
+    const opinionScore = accuracyOf(factualForMix, sourcingForMix, logicalConsistency, {
+      factual: 0.66,
+      sourcing: 0.18,
+      consistency: logicalConsistency == null ? 0 : 0.16,
+    });
+    overall = Math.min(OPINION_CAP, clamp(round(opinionScore - penalty), 0, 100));
   }
   if (factualBasis === "commentary") overall = Math.min(overall, COMMENTARY_CAP);
   if (!options.searchEnabled) overall = Math.min(overall, SEARCH_OFF_CAP);
-  if (!options.degraded && coveragePool.length >= 4 && coverage < LOW_COVERAGE_THRESHOLD) {
+  if (!options.degraded && pool.length >= 4 && decidedShare < LOW_COVERAGE_THRESHOLD) {
     overall = Math.min(overall, LOW_COVERAGE_CAP);
   }
-  if (outlet === "satire") overall = Math.min(overall, satireCap);
-  if (outlet === "low-credibility") overall = Math.min(overall, LOW_CREDIBILITY_CAP);
-  if (options.provisional) {
-    const covered = options.claimsCovered ?? options.claimsVerified ?? 0;
-    const total = options.claimsTotal ?? 0;
-    const ratio = total > 0 ? clamp(covered / total, 0, 1) : 0;
+  overall = applyTrustCaps(overall, outlet, satireCap);
+
+  const tally = coverageOf(segments);
+  const verifiedForShrink = options.claimsVerified ?? tally.verified;
+  const totalForShrink = options.claimsTotal ?? tally.total;
+  let provisional =
+    !cannotAssess && (options.provisional === true || (options.searchEnabled && uncheckedMaterial > 0));
+  if (provisional) {
+    const ratio = totalForShrink > 0 ? clamp(verifiedForShrink / totalForShrink, 0, 1) : 0;
     const weight = 0.62 + 0.38 * ratio;
     overall = round(SCORE_PRIOR + (overall - SCORE_PRIOR) * weight);
-    if (outlet === "satire") overall = Math.min(overall, satireCap);
-    if (outlet === "low-credibility") overall = Math.min(overall, LOW_CREDIBILITY_CAP);
+    overall = applyTrustCaps(overall, outlet, satireCap);
     if (opinionPiece && factualBasis !== "commentary" && outlet !== "satire" && outlet !== "low-credibility") {
       overall = Math.min(overall, OPINION_CAP);
     }
     if (factualBasis === "commentary") overall = Math.min(overall, COMMENTARY_CAP);
   }
+  if (!cannotAssess && unknownShare >= UNKNOWN_SHARE_THRESHOLD) overall = Math.min(overall, UNKNOWN_SHARE_CAP);
+  if (!cannotAssess && uncheckedMaterial > 0) overall = Math.min(overall, UNCHECKED_CAP);
+  if (!cannotAssess && falseCount > 0) overall = Math.min(overall, keyFalse ? FALSE_KEY_CAP : FALSE_BAND_CAP);
+  if (!cannotAssess) overall = applyTrustCaps(overall, outlet, satireCap);
 
+  const assessment: Assessment = cannotAssess ? "cannot-assess" : provisional ? "provisional" : "final";
   const poolCounts = emptyCounts();
-  for (const segment of coveragePool) poolCounts[segment.label] += 1;
-  const tally = coverageOf(segments);
+  for (const segment of pool) if (segment.label !== "Not checked") poolCounts[segment.label] += 1;
 
   const verdict = buildVerdict(
     {
-      overall,
+      overall: cannotAssess ? null : overall,
+      cannotAssess,
       counts,
       poolCounts,
       outsideSearch,
@@ -336,20 +408,49 @@ export function aggregateScore(
       claimsVerified: options.claimsTotal !== undefined ? (options.claimsVerified ?? 0) : tally.verified,
       claimsTotal: options.claimsTotal !== undefined ? options.claimsTotal : tally.total,
       modelKnowledge: modelKnowledgeCount,
+      consistencyChecked: options.consistencyChecked !== false,
     },
     options.uiLanguage,
   );
 
   return {
-    factualAccuracy: options.provisional ? null : factualAccuracy,
+    factualAccuracy: cannotAssess || provisional ? null : factualAccuracy,
     factualBasis,
-    sourcing: options.provisional ? null : sourcing,
+    sourcing: cannotAssess || provisional ? null : sourcing,
     toneNeutrality,
     logicalConsistency,
-    overall,
+    overall: cannotAssess ? null : overall,
+    assessment,
     verdict,
     counts,
   };
+}
+
+function accuracyOf(
+  factual: number,
+  sourcing: number,
+  consistency: number | null,
+  weights: { factual: number; sourcing: number; consistency: number } = {
+    factual: WEIGHTS.factual,
+    sourcing: WEIGHTS.sourcing,
+    consistency: consistency == null ? 0 : WEIGHTS.consistency,
+  },
+): number {
+  const consistencyWeight = consistency == null ? 0 : weights.consistency;
+  const sum = weights.factual + weights.sourcing + consistencyWeight;
+  if (sum === 0) return factual;
+  return (
+    (weights.factual / sum) * factual +
+    (weights.sourcing / sum) * sourcing +
+    (consistencyWeight / sum) * (consistency ?? 0)
+  );
+}
+
+function applyTrustCaps(overall: number, outlet: OutletKind, satireCap: number): number {
+  let next = overall;
+  if (outlet === "satire") next = Math.min(next, satireCap);
+  if (outlet === "low-credibility") next = Math.min(next, LOW_CREDIBILITY_CAP);
+  return next;
 }
 
 /**
@@ -372,7 +473,8 @@ function isMostlyOpinion(counts: Record<Label, number>): boolean {
 
 function buildVerdict(
   input: {
-    overall: number;
+    overall: number | null;
+    cannotAssess: boolean;
     counts: Record<Label, number>;
     poolCounts: Record<Label, number>;
     outsideSearch: number;
@@ -386,11 +488,13 @@ function buildVerdict(
     claimsVerified: number;
     claimsTotal: number;
     modelKnowledge: number;
+    consistencyChecked: boolean;
   },
   lang: UiLanguage,
 ): string {
   const {
     overall,
+    cannotAssess,
     counts,
     poolCounts,
     outsideSearch,
@@ -404,12 +508,37 @@ function buildVerdict(
     claimsVerified,
     claimsTotal,
     modelKnowledge,
+    consistencyChecked,
   } = input;
   const checked = poolCounts.True + poolCounts.False + poolCounts.Misleading;
   const checkable = checked + poolCounts.Unverifiable;
   const parts: string[] = [];
 
-  if (outlet === "satire") {
+  if (cannotAssess) {
+    if (outlet === "satire") {
+      parts.push(
+        lang === "el"
+          ? "Το κείμενο δεν μπορεί να αξιολογηθεί. Είναι σάτιρα, όχι είδηση."
+          : "This article cannot be assessed. It is satire, not news.",
+      );
+    } else if (outlet === "low-credibility") {
+      parts.push(
+        lang === "el"
+          ? "Το κείμενο δεν μπορεί να αξιολογηθεί. Η πηγή έχει ιστορικό αναξιόπιστων ισχυρισμών."
+          : "This article cannot be assessed. The outlet has a record of unreliable claims.",
+      );
+    } else if (searchDegraded && checked === 0) {
+      parts.push(
+        lang === "el"
+          ? "Το κείμενο δεν μπορεί να αξιολογηθεί: η ζωντανή αναζήτηση απέτυχε."
+          : "This article cannot be assessed: live search failed.",
+      );
+    } else {
+      parts.push(
+        lang === "el" ? "Το κείμενο δεν μπορεί να αξιολογηθεί." : "This article cannot be assessed.",
+      );
+    }
+  } else if (outlet === "satire") {
     parts.push(
       lang === "el"
         ? `Το κείμενο βαθμολογείται με ${overall}/100 και είναι σάτιρα, όχι είδηση.`
@@ -441,9 +570,7 @@ function buildVerdict(
     );
   } else {
     parts.push(
-      lang === "el"
-        ? `Το κείμενο βαθμολογείται με ${overall}/100.`
-        : `The article scores ${overall}/100.`,
+      lang === "el" ? `Το κείμενο βαθμολογείται με ${overall}/100.` : `The article scores ${overall}/100.`,
     );
   }
 
@@ -473,11 +600,11 @@ function buildVerdict(
     parts.push(
       lang === "el"
         ? outsideSearch === 1
-          ? "1 ισχυρισμός έμεινε εκτός αναζήτησης και δεν μετρά ως κενό κάλυψης."
-          : `${outsideSearch} ισχυρισμοί έμειναν εκτός αναζήτησης και δεν μετρούν ως κενό κάλυψης.`
+          ? "1 ισχυρισμός έμεινε εκτός αναζήτησης και μετρά ως άγνωστος."
+          : `${outsideSearch} ισχυρισμοί έμειναν εκτός αναζήτησης και μετρούν ως άγνωστοι.`
         : outsideSearch === 1
-          ? "1 further claim was outside this search and does not count as a coverage gap."
-          : `${outsideSearch} further claims were outside this search and do not count as a coverage gap.`,
+          ? "1 further claim was outside this search and counts as unknown."
+          : `${outsideSearch} further claims were outside this search and count as unknown.`,
     );
   }
   const notChecked = counts["Not checked"];
@@ -485,11 +612,11 @@ function buildVerdict(
     parts.push(
       lang === "el"
         ? notChecked === 1
-          ? "1 ισχυρισμός δεν ελέγχθηκε, για εξοικονόμηση μονάδων αναζήτησης."
-          : `${notChecked} ισχυρισμοί δεν ελέγχθηκαν, για εξοικονόμηση μονάδων αναζήτησης.`
+          ? "1 ισχυρισμός δεν ελέγχθηκε, για εξοικονόμηση μονάδων αναζήτησης, και μετρά ως άγνωστος."
+          : `${notChecked} ισχυρισμοί δεν ελέγχθηκαν, για εξοικονόμηση μονάδων αναζήτησης, και μετρούν ως άγνωστοι.`
         : notChecked === 1
-          ? "1 claim was not checked, to save search credits."
-          : `${notChecked} claims were not checked, to save search credits.`,
+          ? "1 claim was not checked, to save search credits. It counts as unknown."
+          : `${notChecked} claims were not checked, to save search credits. They count as unknown.`,
     );
   }
   if (counts.Personal > 0) {
@@ -535,6 +662,13 @@ function buildVerdict(
         : modelKnowledge === 1
           ? "1 claim is labelled from model knowledge and is not included in the score."
           : `${modelKnowledge} claims are labelled from model knowledge and are not included in the score.`,
+    );
+  }
+  if (!consistencyChecked && !thin) {
+    parts.push(
+      lang === "el"
+        ? "Ο έλεγχος συνέπειας δεν ολοκληρώθηκε και δεν μετρά ως πλήρης."
+        : "The consistency check did not finish, so it is not scored as consistent.",
     );
   }
   return parts.join(" ");
