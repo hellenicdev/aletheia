@@ -1,5 +1,13 @@
 export type OutletKind = "news" | "opinion" | "satire" | "low-credibility" | "unknown";
 
+/**
+ * Hand-maintained host lists. A domain is added only when the outlet is widely
+ * documented as satire, or as a site that has repeatedly published fabricated
+ * claims (for example press-watchdog writeups and corrections, not a model
+ * guess and not a live reputation feed). Adding or removing a host is a code
+ * change. A domain that is not on either list is ordinary news. Pasted text has
+ * no domain, so it never produces a satire or low-credibility sentence.
+ */
 const SATIRE = [
   "theonion.com",
   "babylonbee.com",
@@ -151,8 +159,9 @@ export function resolveOutlet(options: {
 }): OutletKind {
   const listed = outletFromDomain(options.domain);
   if (listed) return listed;
-  if (options.genre === "satire" && options.tone < 75) return "satire";
-  if (options.genre === "unreliable" && options.tone < 85) return "low-credibility";
+  // Tone is not a reputation signal. A harsh article on an unlisted domain stays news.
+  void options.tone;
+  // A model genre of satire or unreliable is not a track record. Only the lists above are.
   if (options.genre === "opinion") return "opinion";
   if (!options.domain) return "unknown";
   return "news";
