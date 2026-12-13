@@ -64,6 +64,12 @@ function headlineSegment<T extends { text: string; start: number }>(
   return ordered.find((segment) => matchesTitle(segment.text, title)) ?? null;
 }
 
+/** The sentence restates the headline. Used to keep that claim in the score. */
+export function isHeadlineText(text: string, title: string | null): boolean {
+  if (!title || !title.trim()) return false;
+  return matchesTitle(text, title);
+}
+
 function matchesTitle(text: string, title: string): boolean {
   if (tokenOverlap(text, title) >= 0.34 || tokenOverlap(title, text) >= 0.6) return true;
   const left = text.replace(/\s+/g, " ").trim().toLowerCase();

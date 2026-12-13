@@ -175,7 +175,7 @@ app.innerHTML = `
             </svg>
             <div class="gauge-readout">
               <span class="gauge-number" id="gauge-number">—</span>
-              <span class="gauge-of">/100</span>
+              <span class="gauge-of" id="gauge-of">/100</span>
               <span class="gauge-status" id="gauge-status" hidden></span>
             </div>
           </div>
@@ -284,6 +284,7 @@ const verdictEl = $<HTMLElement>("#verdict");
 const gauge = $<HTMLElement>("#gauge");
 const gaugeValue = $<SVGCircleElement>("#gauge-value");
 const gaugeNumber = $<HTMLElement>("#gauge-number");
+const gaugeOf = $<HTMLElement>("#gauge-of");
 const gaugeStatus = $<HTMLElement>("#gauge-status");
 const newAnalysis = $<HTMLButtonElement>("#expand-button");
 let healthKind: "unknown" | "down" | "search" | "nosearch" = "unknown";
@@ -762,6 +763,12 @@ function claimReason(segment: SegmentResult): DocumentFragment {
     list.append(item);
   }
   fragment.append(list);
+  if (segment.possibleDependence) {
+    const note = document.createElement("p");
+    note.className = "explanation";
+    note.textContent = t(state.lang, "dependenceNote");
+    fragment.append(note);
+  }
   return fragment;
 }
 
@@ -777,11 +784,12 @@ function renderScore() {
   const result = state.result;
   const bandEl = $<HTMLElement>("#band");
   if (!result) {
-    gauge.classList.remove("is-provisional", "is-ready");
+    gauge.classList.remove("is-provisional", "is-unassessed", "is-ready");
     gauge.dataset.band = "mid";
     gauge.setAttribute("aria-label", t(state.lang, "scoreLabel"));
     gaugeValue.style.strokeDashoffset = String(ARC);
     gaugeNumber.textContent = "—";
+    gaugeOf.hidden = false;
     gaugeStatus.hidden = true;
     bandEl.hidden = true;
     bandEl.textContent = "";
@@ -797,23 +805,43 @@ function renderScore() {
     return;
   }
   const overall = result.score.overall;
-  const provisional = result.provisional === true;
-  const band = scoreBand(overall, provisional);
+  const cannotAssess = result.score.assessment === "cannot-assess" || overall == null;
+  const provisional = result.provisional === true && !cannotAssess;
+  const band = scoreBand(cannotAssess ? null : overall, provisional);
   gauge.classList.toggle("is-provisional", provisional);
-  gauge.dataset.band = overall < 45 ? "low" : overall < 75 ? "mid" : "high";
-  gaugeStatus.hidden = !provisional;
-  gaugeStatus.textContent = provisional ? t(state.lang, "provisional") : "";
+  gauge.classList.toggle("is-unassessed", cannotAssess);
+  gauge.dataset.band = cannotAssess ? "cannot-assess" : overall < 45 ? "low" : overall < 75 ? "mid" : "high";
+  gaugeOf.hidden = cannotAssess;
+  gaugeStatus.hidden = !provisional && !cannotAssess;
+  gaugeStatus.textContent = cannotAssess ? t(state.lang, "cannotAssess") : provisional ? t(state.lang, "provisional") : "";
   gauge.setAttribute(
     "aria-label",
-    `${t(state.lang, "scoreLabel")} ${overall}${provisional ? `, ${t(state.lang, "provisional")}` : ""}`,
+    cannotAssess
+      ? `${t(state.lang, "scoreLabel")}, ${t(state.lang, "cannotAssess")}`
+      : `${t(state.lang, "scoreLabel")} ${overall}${provisional ? `, ${t(state.lang, "provisional")}` : ""}`,
   );
   const bandKey: MessageKey =
-    band === "high" ? "bandHigh" : band === "mid" ? "bandMid" : band === "low" ? "bandLow" : "bandProvisional";
+    band === "high"
+      ? "bandHigh"
+      : band === "mid"
+        ? "bandMid"
+        : band === "low"
+          ? "bandLow"
+          : band === "cannot-assess"
+            ? "bandCannot"
+            : "bandProvisional";
   bandEl.hidden = false;
   bandEl.dataset.band = band;
   bandEl.textContent = t(state.lang, bandKey);
   bandEl.classList.toggle("is-ready", state.reveal);
-  animateGauge(overall, state.reveal);
+  if (cannotAssess) {
+    gaugeToken += 1;
+    gauge.classList.remove("is-ready");
+    gaugeValue.style.strokeDashoffset = String(ARC);
+    gaugeNumber.textContent = "—";
+  } else {
+    animateGauge(overall, state.reveal);
+  }
   verdictEl.textContent = result.score.verdict;
   verdictEl.classList.toggle("is-ready", state.reveal);
   if (state.reveal) $<HTMLElement>("#report-ready").textContent = t(state.lang, "reportReady");
@@ -1328,13 +1356,24 @@ function articleUrlForShare(): string | null {
 
 function currentShare() {
   const result = state.result;
-  const score = result?.score.overall ?? 0;
+  const score = result?.score.overall ?? null;
   const band = scoreBand(score, result?.provisional === true);
   const bandKey: MessageKey =
-    band === "high" ? "bandHigh" : band === "mid" ? "bandMid" : band === "low" ? "bandLow" : "bandProvisional";
+    band === "high"
+      ? "bandHigh"
+      : band === "mid"
+        ? "bandMid"
+        : band === "low"
+          ? "bandLow"
+          : band === "cannot-assess"
+            ? "bandCannot"
+            : "bandProvisional";
   const when = result?.analyzedAt ? formatAnalyzedAt(result.analyzedAt, state.lang) : null;
   const checked = when ? t(state.lang, "shareChecked").replaceAll("{when}", when) : "";
-  const text = shareMessage(t(state.lang, "shareText"), score, t(state.lang, bandKey), checked);
+  const text =
+    score == null
+      ? `${t(state.lang, "shareTextCannot")}${checked}`
+      : shareMessage(t(state.lang, "shareText"), score, t(state.lang, bandKey), checked);
   const articleUrl = articleUrlForShare();
   const url = articleUrl ? reportPermalink(state.lang, articleUrl, location) : null;
   return { text, url, subject: t(state.lang, "shareSubject"), title: t(state.lang, "shareSubject") };

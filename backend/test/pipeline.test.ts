@@ -513,7 +513,9 @@ describe("analyze", () => {
     expect(result.score.factualAccuracy).toBeNull();
     expect(result.score.sourcing).toBeNull();
     expect(result.provisional).toBe(true);
-    expect(result.score.overall).toBe(57);
+    expect(result.score.assessment).toBe("cannot-assess");
+    expect(result.score.overall).toBeNull();
+    expect(result.score.verdict).toContain("cannot be assessed");
     expect(result.score.verdict).toContain("Only 0 of 3 claims could be verified (");
     expect(result.score.verdict).not.toContain("factual claims were checked");
     expect(result.meta.subrequests.total).toBeLessThanOrEqual(3);
@@ -776,7 +778,7 @@ describe("analyze", () => {
       isProvisionalScore({
         searchEnabled: true,
         searchState: result.meta.searchStatus.state,
-        claimsCovered: result.claimsCovered,
+        claimsVerified: result.claimsVerified,
         claimsTotal: result.claimsTotal,
       }),
     );
@@ -892,7 +894,9 @@ describe("analyze", () => {
     expect(result.segments[0]?.label).toBe("Unverifiable");
     expect(result.segments[0]?.explanation.toLowerCase()).toMatch(/failed|did not finish/);
     expect(result.meta.warnings.some((warning) => /deadline|timed out|subrequest/i.test(warning))).toBe(true);
-    expect(result.score.verdict).toContain("/100");
+    expect(result.score.assessment).toBe("cannot-assess");
+    expect(result.score.overall).toBeNull();
+    expect(result.score.verdict).toContain("cannot be assessed");
   });
 
   it("treats an opinion-section URL as a column even when the model says news", async () => {
@@ -981,7 +985,7 @@ describe("analyze", () => {
                 {
                   url: "https://www.reuters.com/world/harbour",
                   title: "Harbour notice",
-                  description: "Councillors approved the harbour measure and left twelve boats waiting.",
+                  description: "The council voted 7 to 2 on Monday. Twelve boats remain on the waiting list.",
                 },
               ],
             },
@@ -1031,8 +1035,12 @@ describe("analyze", () => {
     );
     expect(Date.now() - started).toBeLessThan(2_000);
     expect(result.contradictions).toEqual([]);
+    expect(result.score.assessment).toBe("final");
+    expect(result.score.overall).not.toBeNull();
+    expect(result.score.logicalConsistency).toBeNull();
     expect(result.score.verdict).toContain("/100");
     expect(result.score.verdict.toLowerCase()).toContain("outlet is unknown");
+    expect(result.score.verdict).toContain("did not finish");
     expect(result.meta.outlet).toBe("unknown");
     expect(result.meta.warnings.some((warning) => /consistency timed out/i.test(warning))).toBe(true);
     expect(result.meta.consistencyFailed).toBe(true);

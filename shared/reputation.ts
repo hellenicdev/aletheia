@@ -62,10 +62,17 @@ export function hostOf(url: string): string | null {
   }
 }
 
-/** Country editions of the same newsroom. bbc.co.uk is not a second source for bbc.com. */
+/**
+ * Same publisher, including a country edition or a short link the outlet owns.
+ * A page on one of these is not a second source for an article on another.
+ */
 const OUTLET_FAMILIES = [
   ["bbc.com", "bbc.co.uk"],
   ["theguardian.com", "guardian.co.uk"],
+  ["nytimes.com", "nyti.ms"],
+  ["washingtonpost.com", "wapo.st"],
+  ["kathimerini.gr", "ekathimerini.com"],
+  ["reuters.com", "reutersagency.com"],
 ];
 
 export function sameOutlet(url: string, articleDomain: string | null): boolean {

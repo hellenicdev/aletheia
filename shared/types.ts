@@ -42,18 +42,33 @@ export interface SegmentResult {
   evidenceMode: EvidenceMode;
   /** Machine-readable cause. Null when the label is not Unverifiable. */
   unverifiableReason?: UnverifiableReason | null;
+  /**
+   * A cited page overlaps this article's wording. It can still corroborate.
+   * Provenance, not this flag, is what rejects a copy.
+   */
+  possibleDependence?: boolean;
 }
+
+/**
+ * `final` is an accuracy number. `provisional` is a faded number.
+ * `cannot-assess` means a key claim, or every checkable claim, has no
+ * confirmed or refuted source, so the gauge has no number.
+ */
+export type Assessment = "final" | "provisional" | "cannot-assess";
 
 export interface SubScores {
   factualAccuracy: number | null;
   factualBasis: "measured" | "uncertain" | "commentary";
   sourcing: number | null;
   toneNeutrality: number | null;
-  logicalConsistency: number;
+  /** Null when the contradiction check did not finish. That is not a score of 100. */
+  logicalConsistency: number | null;
 }
 
 export interface ScoreResult extends SubScores {
-  overall: number;
+  /** Null when the article cannot be assessed. Tone stays on toneNeutrality. */
+  overall: number | null;
+  assessment: Assessment;
   verdict: string;
   counts: Record<Label, number>;
 }
@@ -113,13 +128,13 @@ export interface AnalysisResult {
   /**
    * Selected claims labelled True, False, or Misleading that have at least one
    * relevant cited source. The verdict sentence uses this count and says
-   * "confirmed or refuted", so it is not the provisional coverage ratio.
+   * "confirmed or refuted". The provisional flag uses it too.
    */
   claimsVerified: number;
   /**
-   * Selected checkable claims that have at least one relevant independent source,
-   * whatever the label, Unverifiable included. The provisional flag uses this
-   * count. It is larger than claimsVerified when sourced claims stay unverified.
+   * Selected checkable claims that cite a relevant independent page, whatever
+   * the label. A citation on an Unverifiable claim is counted here and is not
+   * a confirmed or refuted claim. The provisional flag uses claimsVerified.
    */
   claimsCovered: number;
   /**
@@ -128,10 +143,11 @@ export interface AnalysisResult {
    */
   claimsTotal: number;
   /**
-   * True when live search is not ok, or fewer than 40% of the coverage claims
-   * are covered by a relevant independent source. The gauge is provisional, the
-   * factual and sourcing sub-scores are empty, and the overall is pulled part
-   * of the way toward a neutral prior.
+   * True when live search is not ok, fewer than 40% of the coverage claims are
+   * confirmed or refuted, or a material claim was left unchecked. The gauge is
+   * provisional and the factual and sourcing figures are hidden. A key claim
+   * with no confirmed or refuted source is cannot-assess instead, and this
+   * flag stays false.
    */
   provisional: boolean;
   meta: {

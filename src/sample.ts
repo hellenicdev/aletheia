@@ -259,7 +259,7 @@ export function buildSample(lang: UiLanguage): AnalysisResult {
     claimsVerified: 4,
     claimsCovered: 4,
     claimsTotal: 5,
-    provisional: false,
+    provisional: score.assessment !== "final",
     meta: {
       searchEnabled: true,
       searchDegraded: false,
@@ -566,7 +566,7 @@ function fixtureReport(
     claimsVerified: options.claimsVerified,
     claimsCovered: options.claimsCovered,
     claimsTotal: options.claimsTotal,
-    provisional: options.provisional,
+    provisional: score.assessment !== "final",
     meta: {
       searchEnabled: true,
       searchDegraded: options.searchState !== "ok",

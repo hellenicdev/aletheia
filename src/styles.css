@@ -509,9 +509,11 @@ input::placeholder {
 .gauge[data-band="low"] .gauge-value { stroke: var(--false); }
 .gauge[data-band="mid"] .gauge-value { stroke: var(--misleading); }
 .gauge[data-band="high"] .gauge-value { stroke: var(--true); }
-.gauge.is-provisional .gauge-value { stroke: rgba(255, 255, 255, 0.28); }
+.gauge.is-provisional .gauge-value,
+.gauge.is-unassessed .gauge-value { stroke: rgba(255, 255, 255, 0.28); }
 .gauge.is-provisional .gauge-number,
-.gauge.is-provisional .gauge-of { color: var(--faint); }
+.gauge.is-provisional .gauge-of,
+.gauge.is-unassessed .gauge-number { color: var(--faint); }
 
 .gauge.is-ready::after {
   content: "";
@@ -526,7 +528,8 @@ input::placeholder {
 .gauge[data-band="low"].is-ready::after { border-color: var(--false); }
 .gauge[data-band="mid"].is-ready::after { border-color: var(--misleading); }
 .gauge[data-band="high"].is-ready::after { border-color: var(--true); }
-.gauge.is-provisional.is-ready::after { border-color: rgba(255, 255, 255, 0.45); }
+.gauge.is-provisional.is-ready::after,
+.gauge.is-unassessed.is-ready::after { border-color: rgba(255, 255, 255, 0.45); }
 
 .gauge-readout {
   position: absolute;
@@ -570,7 +573,8 @@ input::placeholder {
 .band[data-band="high"] { color: var(--true); background: var(--true-bg); }
 .band[data-band="mid"] { color: var(--misleading); background: var(--misleading-bg); }
 .band[data-band="low"] { color: var(--false); background: var(--false-bg); }
-.band[data-band="provisional"] { color: var(--faint); }
+.band[data-band="provisional"],
+.band[data-band="cannot-assess"] { color: var(--faint); }
 .band.is-ready { animation: pop 420ms ease; }
 
 .verdict {

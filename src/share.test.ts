@@ -82,5 +82,6 @@ describe("share text and targets", () => {
     expect(scoreBand(60, false)).toBe("mid");
     expect(scoreBand(20, false)).toBe("low");
     expect(scoreBand(60, true)).toBe("provisional");
+    expect(scoreBand(null, false)).toBe("cannot-assess");
   });
 });

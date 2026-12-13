@@ -1131,6 +1131,7 @@ function savedReport(checked: string, unchecked: string): AnalysisResult {
       toneNeutrality: 80,
       logicalConsistency: 100,
       overall: 50,
+      assessment: "provisional",
       verdict: "old",
       counts: {
         True: 1,

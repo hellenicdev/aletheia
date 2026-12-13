@@ -39,7 +39,9 @@ describe("buildSample", () => {
       expect(high.segments.some((segment) => segment.label === "Misleading")).toBe(true);
       expect(scoreBand(low.score.overall, low.provisional)).toBe("low");
       expect(low.segments.some((segment) => segment.label === "False")).toBe(true);
-      expect(thin.provisional).toBe(true);
+      expect(thin.score.assessment).toBe("cannot-assess");
+      expect(thin.score.overall).toBeNull();
+      expect(scoreBand(thin.score.overall, thin.provisional)).toBe("cannot-assess");
       expect(thin.segments.every((segment) => segment.label === "Unverifiable")).toBe(true);
       expect(thin.segments.every((segment) => segment.sources.length === 0)).toBe(true);
       expect(mixed.segments.map((segment) => segment.label).sort()).toEqual(buildSample(lang).segments.map((segment) => segment.label).sort());
