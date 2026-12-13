@@ -467,6 +467,28 @@ describe("aggregateScore", () => {
     expect(half.overall).toBeGreaterThan(70);
   });
 
+  it("calls a piece mostly opinion only when opinion passages are a majority", () => {
+    const minority = aggregateScore(
+      [
+        ...Array.from({ length: 3 }, () => segment("Opinion", 0.8, false)),
+        ...Array.from({ length: 12 }, () => segment("True")),
+      ],
+      { contradictionCount: 0, searchEnabled: true, uiLanguage: "en" },
+    );
+    expect(minority.verdict).not.toContain("mostly opinion");
+    expect(minority.overall).toBeGreaterThan(65);
+    const majority = aggregateScore(
+      [
+        ...Array.from({ length: 4 }, () => segment("Opinion", 0.8, false)),
+        segment("True"),
+        segment("True"),
+      ],
+      { contradictionCount: 0, searchEnabled: true, uiLanguage: "el" },
+    );
+    expect(majority.verdict).toContain("κυρίως γνώμη");
+    expect(majority.overall).toBeLessThanOrEqual(65);
+  });
+
   it("labels a column with many opinion passages as mostly opinion and scores it below straight news", () => {
     const column = aggregateScore(
       [

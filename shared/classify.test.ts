@@ -165,6 +165,20 @@ describe("opinion section cues", () => {
     expect(looksLikeOpinionSection("https://www.theguardian.com/commentisfree/2026/oct/fees", null, "Fees rose.")).toBe(
       true,
     );
+    expect(
+      looksLikeOpinionSection(
+        "https://www.kathimerini.gr/politics/story",
+        "Σύνοδος στην Άγκυρα",
+        "Γράφει ο Γιάννης Παπαδόπουλος\nΗ κυβέρνηση ανακοίνωσε τη συμφωνία.",
+      ),
+    ).toBe(false);
+    expect(
+      looksLikeOpinionSection(
+        "https://www.bbc.com/news/politics",
+        "Channel crossings",
+        "By Jane Smith\nThe Home Secretary announced the figure.",
+      ),
+    ).toBe(false);
     expect(looksLikeOpinionSection(null, "Δημόσιο Βήμα: η συμφωνία", "Η κυβέρνηση ανακοίνωσε μέτρα.")).toBe(true);
     expect(
       looksLikeOpinionSection(

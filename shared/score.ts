@@ -352,6 +352,13 @@ export function aggregateScore(
   };
 }
 
+/**
+ * Opinion passages must be a strict majority of the passages that are checkable,
+ * unverifiable, opinion, or rhetorical. Personal accounts are not in that set.
+ * One threshold: more than half. A news story that quotes a few evaluations does not qualify.
+ */
+const OPINION_MAJORITY = 0.5;
+
 function isMostlyOpinion(counts: Record<Label, number>): boolean {
   const considered =
     counts.True +
@@ -360,7 +367,7 @@ function isMostlyOpinion(counts: Record<Label, number>): boolean {
     counts.Unverifiable +
     counts.Opinion +
     counts.Rhetorical;
-  return considered > 0 && counts.Opinion >= 3 && counts.Opinion / considered >= 0.2;
+  return considered > 0 && counts.Opinion / considered > OPINION_MAJORITY;
 }
 
 function buildVerdict(

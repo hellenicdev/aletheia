@@ -167,7 +167,7 @@ const OPINION_PATH =
   /\/(?:opinions?|commentisfree|comments?|columns|columnists|op-eds?|oped|apopseis|apopsi|gnomes|gnomi|sxolio|sxolia|dimosio-vima|arthrografia|απόψεις|αποψεις|άποψη|αποψη|γνώμες|γνωμες|σχόλιο|σχολιο)(?:\/|$)/iu;
 
 const OPINION_KICKER =
-  /(?:^|[\n|:—–])\s*(?:opinions?|commentisfree|columns|columnists|op-eds?|oped|apopseis|gnomes|απόψεις|αποψεις|άποψη|αποψη|γνώμες|γνωμες|σχόλιο|σχολιο|δημόσιο\s+βήμα|δημοσιο\s+βημα|αρθρογραφία|αρθρογραφια|γράφει\s+(?:ο|η)|γραφει\s+(?:ο|η))(?=$|[\n|:—–.,\s])/iu;
+  /(?:^|[\n|:—–])\s*(?:opinions?|commentisfree|columns|columnists|op-eds?|oped|apopseis|gnomes|απόψεις|αποψεις|άποψη|αποψη|γνώμες|γνωμες|σχόλιο|σχολιο|δημόσιο\s+βήμα|δημοσιο\s+βημα|αρθρογραφία|αρθρογραφια)(?=$|[\n|:—–.,\s])/iu;
 
 /** URL path or a section kicker, in English or Greek. A mention of "opinion" mid-sentence does not count. */
 export function looksLikeOpinionSection(url: string | null, title: string | null, text: string): boolean {
