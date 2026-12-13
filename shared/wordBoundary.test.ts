@@ -1,6 +1,8 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+// @ts-expect-error The page tsconfig has no Node types. Vitest runs this file in Node.
+import { readdirSync, readFileSync, statSync } from "node:fs";
+// @ts-expect-error The page tsconfig has no Node types. Vitest runs this file in Node.
+import { join } from "node:path";
 
 function sourceFiles(root: string): string[] {
   const out: string[] = [];
@@ -33,10 +35,9 @@ function sideHasNonAsciiLetter(text: string, direction: "forward" | "backward"):
 }
 
 describe("word boundaries", () => {
-  it("does not use \\\\b next to a non-ASCII letter", () => {
-    const roots = ["shared", "backend/src"];
+  it("does not use \\b next to a non-ASCII letter", () => {
     const failures: string[] = [];
-    for (const root of roots) {
+    for (const root of ["shared", "backend/src"]) {
       for (const file of sourceFiles(root)) {
         const lines = readFileSync(file, "utf8").split("\n");
         lines.forEach((line, index) => {
