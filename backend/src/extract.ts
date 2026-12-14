@@ -1,7 +1,8 @@
 import { cleanupArticle, proseScore } from "../../shared/articleText";
 import { looksLikeOpinionSection, opinionCueFromHtml } from "../../shared/classify";
 import type { UiLanguage } from "../../shared/labels";
-import { pageUnreadMessage } from "../../shared/messages";
+import { notArticleMessage, pageUnreadMessage } from "../../shared/messages";
+import { truncateAtBoundary } from "../../shared/sentences";
 import { isBudgetExhausted } from "./budget";
 import { fetchSignal, isDeadline, raceAbort } from "./deadline";
 import type { RequestQueue } from "./firecrawl";
@@ -30,6 +31,10 @@ export interface ExtractedArticle {
   fromPreferred?: boolean;
   opinionSection?: boolean;
   ignoredLines: number;
+  /** True when the text was cut at the character cap. */
+  truncated: boolean;
+  /** Character length before that cap. */
+  originalLength: number;
 }
 
 const SKIP_TAGS = new Set([
@@ -88,8 +93,21 @@ const BLOCK_TAGS = new Set([
 const ARTICLE_CLASS =
   /article|story-body|post-content|entry-content|article-body|post-body|RichTextStoryBody|text-block/i;
 
-const JUNK_REGION =
-  /(?:^|[\s_-])(?:cookie|consent|newsletter|subscribe|paywall|modal|sharebar|share-bar|promo|related(?:-stories|-articles|-content|-posts|-links|-coverage)?|read-more|read-next|k-read-more|also-read|more-items|more-stories|more-on-this|most-read|most-popular|top-stories|recommended|recirc|onward|story-package|app-promo|sidebar|nx-sidebar|nx-popular|popular|nav|menu|banner)(?:$|[\s_-])/i;
+/**
+ * A whole class or id token. "sidebar" and "k-read-more-wrapper" match.
+ * "right-sidebar" does not: the hyphen is inside the token, not a boundary.
+ */
+const JUNK_TOKEN =
+  /^(?:cookie|consent|newsletter|subscribe|paywall|modal|sharebar|share-bar|promo|related(?:-stories|-articles|-content|-posts|-links|-coverage)?|read-more|read-next|k-read-more|also-read|more-items|more-stories|more-on-this|most-read|most-popular|top-stories|recommended|recirc|onward|story-package|app-promo|sidebar|nx-sidebar|nx-popular|popular|nav|menu|banner)(?:$|[-_])/i;
+
+/** A lead or a wall, not a full article. Cookie chrome beside a real story does not count. */
+const TEASER_MAX_CHARS = 800;
+
+const PAYWALL_MARKER =
+  /subscribe to (?:continue|read|unlock)|subscription required|subscribers only|for subscribers|already a subscriber|sign in to (?:read|continue|view)|log in to (?:read|continue)|to continue reading|continue reading this article|this (?:article|story|content) is (?:available|reserved) (?:to|for) subscribers|behind a paywall|για συνδρομητ|μόνο για συνδρομητ|αποκλειστικά για συνδρομητ|γίνετε συνδρομητ|αποκτήστε συνδρομ|για να συνεχίσετε την ανάγνωση|συνδεθείτε για να (?:διαβάσετε|συνεχίσετε)|εγγραφείτε για να/iu;
+
+const CONSENT_MARKER =
+  /we use cookies|cookie consent|cookie policy|accept all cookies|accept cookies|manage(?: your)? consent|consent preferences|your privacy choices|χρησιμοποιούμε cookies|πολιτική cookies|αποδοχή cookies|διαχείριση cookies|αποδοχή όλων/iu;
 
 export function extractArticle(
   html: string,
@@ -110,8 +128,8 @@ export function extractArticle(
 
   const publishedAt =
     normalizeDate(metas["article:published_time"]) ||
-    normalizeDate(metas["pubdate"]) ||
     normalizeDate(jsonLd.datePublished) ||
+    normalizeDate(metas["pubdate"]) ||
     normalizeDate(walked.time) ||
     null;
 
@@ -119,36 +137,52 @@ export function extractArticle(
   const article = cleanupArticle(cleanupText(walked.article));
   const cluster = cleanupArticle(cleanupText(walked.cluster));
   const body = cleanupArticle(cleanupText(walked.body));
+  const jsonBody = cleanupArticle(cleanupText(plainText(jsonLd.articleBody || "")));
   const usable = (value: string) => value.length >= LIMITS.minArticleChars && proseScore(value) >= 12;
   const fromPreferred = usable(preferred.text);
-  const chosen = fromPreferred
+  let chosen = fromPreferred
     ? preferred
     : usable(article.text)
       ? article
       : usable(cluster.text)
         ? cluster
         : body;
-  const text = chosen.text;
+  if (usable(jsonBody.text) && !fromPreferred && !usable(article.text) && !usable(cluster.text)) {
+    chosen = jsonBody;
+  }
+  if (
+    usable(jsonBody.text) &&
+    isNotArticlePage(html, chosen.text) &&
+    jsonBody.text.length > chosen.text.length + 200
+  ) {
+    chosen = jsonBody;
+  }
 
   if (isInterstitial(html)) {
     throw new HttpError(422, "The page returned a browser check instead of the article. Paste the text instead.");
   }
-  if (text.length < LIMITS.minArticleChars) {
+  if (isNotArticlePage(html, chosen.text)) {
+    throw new HttpError(422, notArticleMessage("en"), { reason: "not_article" });
+  }
+  if (chosen.text.length < LIMITS.minArticleChars) {
     throw new HttpError(
       422,
       "Could not find enough article text on that page. Paste the text instead.",
     );
   }
 
+  const capped = truncateAtBoundary(chosen.text, LIMITS.maxArticleChars);
   return {
     title,
-    text: text.slice(0, LIMITS.maxArticleChars),
+    text: capped.text,
     publishedAt,
     byline,
     siteName,
-    fromPreferred,
-    opinionSection: looksLikeOpinionSection(pageUrl, title, text) || opinionCueFromHtml(html),
+    fromPreferred: chosen === preferred,
+    opinionSection: looksLikeOpinionSection(pageUrl, title, capped.text) || opinionCueFromHtml(html),
     ignoredLines: chosen.ignoredLines + walked.skippedLines,
+    truncated: capped.truncated,
+    originalLength: capped.originalLength,
   };
 }
 
@@ -198,17 +232,20 @@ export async function fetchArticle(
               proseScore(fromHtml.text) > proseScore(scraped.text) + 40
             ? fromHtml.text
             : scraped.text;
-      if (text.length >= LIMITS.minArticleChars) {
+      const picked = fromHtml && text === fromHtml.text ? fromHtml : null;
+      if (text.length >= LIMITS.minArticleChars && !isNotArticlePage(scraped.rawHtml ?? text, text)) {
         return {
           title: scraped.title,
-          text: text.slice(0, LIMITS.maxArticleChars),
+          text,
           publishedAt: scraped.publishedAt,
           byline: scraped.byline,
           siteName: scraped.siteName,
           finalUrl: scraped.finalUrl,
           via: "firecrawl",
           fromPreferred: fromHtml?.fromPreferred,
-          ignoredLines: fromHtml && text === fromHtml.text ? fromHtml.ignoredLines : scraped.ignoredLines,
+          ignoredLines: picked ? picked.ignoredLines : scraped.ignoredLines,
+          truncated: picked ? picked.truncated : scraped.truncated,
+          originalLength: picked ? picked.originalLength : scraped.originalLength,
           opinionSection:
             looksLikeOpinionSection(scraped.finalUrl, scraped.title, text) ||
             opinionCueFromHtml(scraped.rawHtml ?? ""),
@@ -217,7 +254,7 @@ export async function fetchArticle(
       scrapeNote = "scrape returned no article text";
       logEvent("extract_failed", { provider: "firecrawl", reason: "empty" });
     } catch (error) {
-      if (isDeadline(error) || isBudgetExhausted(error)) throw error;
+      if (isDeadline(error) || isBudgetExhausted(error) || isNotArticle(error)) throw error;
       scrapeNote = error instanceof Error ? error.message : "scrape failed";
       logEvent("extract_failed", { provider: "firecrawl", reason: "rejected" });
     }
@@ -229,9 +266,11 @@ export async function fetchArticle(
     return { ...direct, via: key ? "direct" : "local" };
   } catch (error) {
     // A direct-fetch failure, including a size cap, a block, a short page, or
-    // its own timeout, must still try Tavily. Only the analysis deadline and
-    // the subrequest budget stop the chain.
+    // its own timeout, must still try Tavily. A paywall or consent wall is not
+    // an article, so it is not sent on to another provider. Only the analysis
+    // deadline and the subrequest budget stop the chain otherwise.
     if (isDeadline(error) || isBudgetExhausted(error)) throw error;
+    if (isNotArticle(error)) throw localizedNotArticle(error, uiLanguage, key ? "direct" : "local");
     directError = error;
   }
 
@@ -254,23 +293,30 @@ export async function fetchArticle(
           )
         : null;
       const text = fromHtml && fromHtml.text.length >= LIMITS.minArticleChars ? fromHtml.text : extracted.text;
-      const ignoredLines = fromHtml && text === fromHtml.text ? fromHtml.ignoredLines : extracted.ignoredLines;
+      const picked = fromHtml && text === fromHtml.text ? fromHtml : null;
+      const ignoredLines = picked ? picked.ignoredLines : extracted.ignoredLines;
+      if (isNotArticlePage(extracted.raw, text)) {
+        throw new HttpError(422, notArticleMessage(uiLanguage), { extraction: "direct", reason: "not_article" });
+      }
       if (text.length >= LIMITS.minArticleChars) {
+        const capped = truncateAtBoundary(text, LIMITS.maxArticleChars);
         return {
           title: extracted.title,
-          text: text.slice(0, LIMITS.maxArticleChars),
+          text: capped.text,
           publishedAt: null,
           byline: null,
           siteName: null,
           finalUrl: extracted.finalUrl,
           via: "tavily",
           ignoredLines,
+          truncated: capped.truncated || picked?.truncated === true,
+          originalLength: capped.truncated ? capped.originalLength : picked?.originalLength ?? text.length,
           opinionSection: looksLikeOpinionSection(extracted.finalUrl, extracted.title, text),
         };
       }
       logEvent("extract_failed", { provider: "tavily", reason: "empty" });
     } catch (error) {
-      if (isDeadline(error) || isBudgetExhausted(error) || isCreditDenied(error)) throw error;
+      if (isDeadline(error) || isBudgetExhausted(error) || isCreditDenied(error) || isNotArticle(error)) throw error;
       logEvent("extract_failed", { provider: "tavily", reason: "rejected" });
     }
   }
@@ -301,10 +347,19 @@ function directFailureReason(error: unknown, scrapeNote: string): string {
   return scrape ? `${scrape}; ${direct}` : direct;
 }
 
+function localizedNotArticle(error: unknown, uiLanguage: UiLanguage, extraction: "direct" | "local"): HttpError {
+  if (error instanceof HttpError && error.message === notArticleMessage(uiLanguage)) return error;
+  return new HttpError(422, notArticleMessage(uiLanguage), { extraction, reason: "not_article" });
+}
+
+function isNotArticle(error: unknown): boolean {
+  return error instanceof HttpError && error.reason === "not_article";
+}
+
 function htmlBody(
   html: string | null,
   pageUrl: string,
-): { text: string; fromPreferred: boolean; ignoredLines: number } | null {
+): { text: string; fromPreferred: boolean; ignoredLines: number; truncated: boolean; originalLength: number } | null {
   if (!html) return null;
   try {
     const extracted = extractArticle(html, pageUrl);
@@ -312,6 +367,8 @@ function htmlBody(
       text: extracted.text,
       fromPreferred: extracted.fromPreferred === true,
       ignoredLines: extracted.ignoredLines,
+      truncated: extracted.truncated,
+      originalLength: extracted.originalLength,
     };
   } catch {
     return null;
@@ -364,25 +421,53 @@ async function fetchArticleDirect(
     throw new HttpError(422, "Only HTML articles can be fetched. Paste the text instead.");
   }
 
-  const html = stripHeavyMarkup(await readLimited(response, LIMITS.maxPageBytes));
+  const bytes = await readLimitedBytes(response, LIMITS.maxPageBytes);
+  const html = stripHeavyMarkup(decodeHtmlBytes(bytes, type));
   const extracted = extractArticle(html, current.toString());
   return { ...extracted, finalUrl: current.toString() };
 }
 
-/** Drop script, style, and inline JSON before Readability so a large shell does not crowd out the article. */
+/** Drop script and style blocks. JSON-LD stays so the article fields can be read. */
 export function stripHeavyMarkup(html: string): string {
   return html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<script\b([^>]*)>[\s\S]*?<\/script>/gi, (full, attrs: string) =>
+      /type\s*=\s*(?:"application\/ld\+json"|'application\/ld\+json'|application\/ld\+json)/i.test(attrs) ? full : " ",
+    )
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ");
+}
+
+/** Content-Type charset, then a meta charset, then UTF-8. */
+export function decodeHtmlBytes(bytes: Uint8Array, contentType?: string | null): string {
+  const label = charsetFromContentType(contentType) || sniffMetaCharset(bytes) || "utf-8";
+  try {
+    return new TextDecoder(label).decode(bytes);
+  } catch {
+    return new TextDecoder("utf-8").decode(bytes);
+  }
+}
+
+export function charsetFromContentType(header: string | null | undefined): string | null {
+  if (!header) return null;
+  const match = header.match(/charset\s*=\s*"?([A-Za-z0-9._:-]+)"?/i);
+  const label = match?.[1]?.trim().toLowerCase();
+  return label || null;
+}
+
+function sniffMetaCharset(bytes: Uint8Array): string | null {
+  const head = bytes.subarray(0, Math.min(bytes.length, 2048));
+  const ascii = new TextDecoder("iso-8859-1").decode(head);
+  const match = ascii.match(/<meta\b[^>]*\bcharset\s*=\s*["']?\s*([A-Za-z0-9._:-]+)/i);
+  const label = match?.[1]?.trim().toLowerCase();
+  return label || null;
 }
 
 /**
  * Read at most `maxBytes`. A longer body is cut there and still returned:
  * the article text sits near the top, ahead of the scripts and widgets.
  */
-async function readLimited(response: Response, maxBytes: number): Promise<string> {
+async function readLimitedBytes(response: Response, maxBytes: number): Promise<Uint8Array> {
   const reader = response.body?.getReader();
-  if (!reader) return "";
+  if (!reader) return new Uint8Array();
   const chunks: Uint8Array[] = [];
   let received = 0;
   while (received < maxBytes) {
@@ -405,7 +490,7 @@ async function readLimited(response: Response, maxBytes: number): Promise<string
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(merged);
+  return merged;
 }
 
 interface Walked {
@@ -463,10 +548,6 @@ function walkHtml(html: string, pageUrl: string): Walked {
       const attributes = attrs(match[2] || "");
       const selfClosing = raw.endsWith("/>") || VOID_TAGS.has(name);
 
-      if (!closing && name === "time" && attributes.datetime) {
-        time = attributes.datetime;
-      }
-
       if (closing || selfClosing) {
         if (name === "p" && !inSkip(stack)) {
           const line = paragraphBuf.replace(/\s+/g, " ").trim();
@@ -483,13 +564,14 @@ function walkHtml(html: string, pageUrl: string): Walked {
       }
 
       const parent = stack[stack.length - 1];
-      const marker = `${attributes.class || ""} ${attributes.id || ""} ${attributes.role || ""}`;
-      const skip =
-        SKIP_TAGS.has(name) ||
-        parent?.skip === true ||
-        attributes.role === "navigation" ||
-        attributes.role === "banner" ||
-        JUNK_REGION.test(marker);
+      const structural = name === "html" || name === "body" || name === "main" || name === "article";
+      const ownJunk =
+        !structural &&
+        (attributes.role === "navigation" || attributes.role === "banner" || hasJunkToken(attributes));
+      const skip = SKIP_TAGS.has(name) || parent?.skip === true || ownJunk;
+      const insideArticle = stack.some((frame) => frame.article);
+      const captureTime = name === "time" && !time && insideArticle && !parent?.skip && !ownJunk;
+      if (captureTime && attributes.datetime) time = attributes.datetime;
       if (skip && !parent?.skip) closeCluster();
       const articleRegion =
         !skip &&
@@ -506,7 +588,7 @@ function walkHtml(html: string, pageUrl: string): Walked {
         preferred: preferredRegion,
         title: name === "title" && !skip,
         h1: name === "h1" && !skip,
-        time: name === "time" && !skip,
+        time: captureTime && !attributes.datetime,
         paragraph: name === "p" && !skip,
       });
       if (name === "p" && !skip) paragraphBuf = "";
@@ -543,6 +625,29 @@ function walkHtml(html: string, pageUrl: string): Walked {
 
 function isInterstitial(html: string): boolean {
   return /just a moment/i.test(html) && /enable javascript|cf-browser-verification|challenge-platform|cf-challenge/i.test(html);
+}
+
+function hasJunkToken(attributes: Record<string, string>): boolean {
+  const raw = `${attributes.class || ""} ${attributes.id || ""}`;
+  for (const token of raw.split(/\s+/)) {
+    if (token && JUNK_TOKEN.test(token)) return true;
+  }
+  return false;
+}
+
+/**
+ * A short body plus a paywall phrase, in the text or the page, is not an article.
+ * A consent wall counts when the extracted text is the wall, or when nothing else was left.
+ */
+function isNotArticlePage(html: string, text: string): boolean {
+  if (text.length >= TEASER_MAX_CHARS) return false;
+  if (PAYWALL_MARKER.test(text) || PAYWALL_MARKER.test(html)) return true;
+  if (CONSENT_MARKER.test(text)) return true;
+  return CONSENT_MARKER.test(html) && text.length < LIMITS.minArticleChars;
+}
+
+function plainText(value: string): string {
+  return value.replace(/<[^>]+>/g, " ");
 }
 
 function inPreferred(stack: Frame[]): boolean {
@@ -631,6 +736,7 @@ function collectJsonLd(html: string): {
   datePublished?: string;
   author?: string;
   publisher?: string;
+  articleBody?: string;
 } {
   const pattern = /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
   let match: RegExpExecArray | null;
@@ -646,9 +752,13 @@ function collectJsonLd(html: string): {
   return {};
 }
 
-function findNewsNode(
-  value: unknown,
-): { headline?: string; datePublished?: string; author?: string; publisher?: string } | null {
+function findNewsNode(value: unknown): {
+  headline?: string;
+  datePublished?: string;
+  author?: string;
+  publisher?: string;
+  articleBody?: string;
+} | null {
   if (!value || typeof value !== "object") return null;
   if (Array.isArray(value)) {
     for (const item of value) {
@@ -666,6 +776,7 @@ function findNewsNode(
       datePublished: typeof record.datePublished === "string" ? record.datePublished : undefined,
       author: personName(record.author),
       publisher: personName(record.publisher),
+      articleBody: typeof record.articleBody === "string" ? record.articleBody : undefined,
     };
   }
   if (record["@graph"]) return findNewsNode(record["@graph"]);

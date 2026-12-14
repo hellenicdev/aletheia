@@ -139,6 +139,27 @@ describe("analysis cache writes", () => {
     expect(puts.every((item) => item.ttl === COMPLETE_CACHE_TTL_SECONDS)).toBe(true);
   });
 
+  it("does not cache a report under another site's URL", async () => {
+    const { cache, puts } = recorded();
+    const result = verdict({ state: "ok", reason: null }, true);
+    result.article = { sourceUrl: "https://evil.example/phish" } as AnalysisResult["article"];
+    await storeAnalysis(cache, { url: page }, "en", result);
+    expect(puts.map((item) => item.key)).toEqual([analysisCacheUrl(page, "en")]);
+
+    puts.length = 0;
+    result.article = { sourceUrl: "https://www.bbc.com/news/story" } as AnalysisResult["article"];
+    await storeAnalysis(cache, { url: "https://www.bbc.co.uk/news/story" }, "en", result);
+    expect(puts).toHaveLength(1);
+
+    puts.length = 0;
+    result.article = { sourceUrl: "https://news.bbc.co.uk/news/story" } as AnalysisResult["article"];
+    await storeAnalysis(cache, { url: "https://www.bbc.co.uk/programmes/story" }, "en", result);
+    expect(puts.map((item) => item.key)).toEqual([
+      analysisCacheUrl("https://www.bbc.co.uk/programmes/story", "en"),
+      analysisCacheUrl("https://news.bbc.co.uk/news/story", "en"),
+    ]);
+  });
+
   it("does not write a second key when the article URL normalises to the same cache entry", async () => {
     const { cache, puts } = recorded();
     const result = verdict({ state: "ok", reason: null }, true);

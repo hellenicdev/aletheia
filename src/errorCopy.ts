@@ -1,3 +1,4 @@
+import { notArticleMessage } from "../shared/messages";
 import { STALL_MESSAGE } from "./api";
 import { t } from "./i18n";
 
@@ -27,6 +28,9 @@ export function presentStreamError(
   }
   if (code === "stall" || message === STALL_MESSAGE) {
     return { message: t(lang, "errorStall"), retryable: true };
+  }
+  if (code === "not_article" || /not an article, or it is behind a paywall|πίσω από συνδρομή/i.test(message)) {
+    return { message: notArticleMessage(lang), retryable: false };
   }
   if (/ended without a result|response was empty/i.test(message)) {
     return { message: t(lang, "errorEmptyResult"), retryable: true };

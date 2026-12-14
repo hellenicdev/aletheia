@@ -1,3 +1,4 @@
+import { registrableHost } from "../../shared/reputation";
 import type { AnalysisResult } from "../../shared/types";
 import { currentPipelineCache, type ResultCache } from "./persistentCache";
 import { PIPELINE_VERSION } from "./version";
@@ -101,9 +102,10 @@ export function storeAnalysis(
     if (
       typeof canonical === "string" &&
       canonical.trim().length > 0 &&
-      normaliseAnalysisUrl(canonical) !== normaliseAnalysisUrl(input.url)
+      normaliseAnalysisUrl(canonical) !== normaliseAnalysisUrl(input.url) &&
+      sameRegistrableSite(input.url, canonical)
     ) {
-      // Share links use the article URL. A redirect must still hit this report.
+      // A redirect on the same site can still hit this report. Another site's URL cannot.
       writes.push(cache.put(canonical, result, language, ttl));
     }
   } else if (input.text && cache.putText) {
@@ -111,6 +113,17 @@ export function storeAnalysis(
   }
   if (writes.length === 0) return undefined;
   return Promise.all(writes).then(() => undefined);
+}
+
+/** Same eTLD+1. A provider sourceURL on another site is not a second cache key. */
+export function sameRegistrableSite(left: string, right: string): boolean {
+  try {
+    const a = registrableHost(new URL(left).hostname);
+    const b = registrableHost(new URL(right).hostname);
+    return a.length > 0 && a === b;
+  } catch {
+    return false;
+  }
 }
 
 export function normaliseCachedText(text: string): string {

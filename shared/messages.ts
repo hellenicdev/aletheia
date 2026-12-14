@@ -25,6 +25,13 @@ export function analysisFailedMessage(lang: UiLanguage): string {
     : "The analysis could not be completed. Try again, or paste the article text.";
 }
 
+/** A paywall teaser or a consent wall, not an article that can be checked. */
+export function notArticleMessage(lang: UiLanguage): string {
+  return lang === "el"
+    ? "Η σελίδα δεν είναι άρθρο ή είναι πίσω από συνδρομή."
+    : "This page is not an article, or it is behind a paywall.";
+}
+
 /** Shown when the page could not be scraped or fetched. Never names the provider status. */
 export function pageUnreadMessage(lang: UiLanguage): string {
   if (lang === "el") {

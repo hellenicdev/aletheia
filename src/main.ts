@@ -879,6 +879,9 @@ function noticeParts(result: AnalysisResult): string[] {
   else if (result.meta.searchDegraded) parts.push(t(state.lang, "searchFailedBanner"));
   if (result.meta.outlet === "satire") parts.push(t(state.lang, "satireBanner"));
   else if (result.meta.outlet === "low-credibility") parts.push(t(state.lang, "lowCredBanner"));
+  if (result.meta.articleTruncated) {
+    parts.push(t(state.lang, "articleTruncated").replaceAll("{count}", String(result.meta.originalLength ?? "")));
+  }
   if (result.truncated) parts.push(t(state.lang, "truncated"));
   if (result.meta.creditLimit === "tavily_monthly") parts.push(t(state.lang, "creditLimitMonth"));
   else if (result.meta.creditLimit === "tavily_daily") parts.push(t(state.lang, "creditLimitDay"));
@@ -1052,6 +1055,14 @@ function renderArticle() {
     const local = document.createElement("span");
     local.textContent = t(state.lang, "localExtract");
     bits.push(local);
+  }
+  if (result.meta.articleTruncated) {
+    const shortened = document.createElement("span");
+    shortened.textContent = t(state.lang, "articleTruncated").replaceAll(
+      "{count}",
+      String(result.meta.originalLength ?? ""),
+    );
+    bits.push(shortened);
   }
   bits.forEach((bit, index) => {
     if (index) meta.append(" · ");

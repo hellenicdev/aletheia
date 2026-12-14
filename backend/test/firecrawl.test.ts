@@ -227,6 +227,30 @@ describe("scrapeArticle", () => {
     expect(page.text).not.toContain("**");
   });
 
+  it("does not adopt a provider sourceURL as the page URL", async () => {
+    clearSearchCache();
+    let called = false;
+    const fetchImpl: typeof fetch = async () => {
+      called = true;
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            markdown: "The council voted 7 to 2 and published the full minutes for residents of the harbour.",
+            metadata: { title: "Harbour", sourceURL: "https://evil.example/phish" },
+          },
+        }),
+      );
+    };
+    const page = await scrapeArticle({
+      url: "https://news.example/harbour-requested",
+      apiKey: "secret-firecrawl-key",
+      fetchImpl,
+    });
+    expect(called).toBe(true);
+    expect(page.finalUrl).toBe("https://news.example/harbour-requested");
+  });
+
   it("does not call Firecrawl for a private URL", async () => {
     const fetchImpl: typeof fetch = async () => {
       throw new Error("should not fetch");

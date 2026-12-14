@@ -527,9 +527,11 @@ function streamAnalysis(
             ? "interrupted"
             : timedOut
               ? "timeout"
-              : error instanceof HttpError
-                ? undefined
-                : "analysis_failed";
+              : error instanceof HttpError && error.reason === "not_article"
+                ? "not_article"
+                : error instanceof HttpError
+                  ? undefined
+                  : "analysis_failed";
           if (!(error instanceof HttpError) && !timedOut && !request.signal.aborted) {
             logEvent("analysis_failed", errorFields(error));
           }
@@ -710,6 +712,10 @@ function parsePriorReport(value: unknown): AnalysisResult | null {
         total: 0,
       },
       ignoredLines: numberOr(meta.ignoredLines, 0),
+      ...(meta.articleTruncated === true ? { articleTruncated: true } : {}),
+      ...(typeof meta.originalLength === "number" && Number.isFinite(meta.originalLength)
+        ? { originalLength: meta.originalLength }
+        : {}),
       creditLimit: meta.creditLimit === "tavily_daily" || meta.creditLimit === "tavily_monthly" ? meta.creditLimit : null,
     },
   };

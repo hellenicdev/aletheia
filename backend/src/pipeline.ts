@@ -28,7 +28,7 @@ import { claimImportance, compareClaims, isHeadlineText, pinHeadlineFirst, token
 import { evidenceSourceRank, outletFromDomain, resolveOutlet } from "../../shared/reputation";
 import { deterministicQuery, queryLanguage, stabilizeQuery, withoutOutletName } from "../../shared/query";
 import { aggregateScore, coverageOf, isProvisionalScore } from "../../shared/score";
-import { splitPastedTitle, splitSentences } from "../../shared/sentences";
+import { splitPastedTitle, splitSentences, truncateAtBoundary } from "../../shared/sentences";
 import { blendTone, combineTone, type Rhetoric } from "../../shared/tone";
 import type {
   AnalysisResult,
@@ -734,7 +734,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
     segments: ordered,
     score,
     contradictions,
-    truncated: segmented.truncated || ingested.truncated,
+    truncated: segmented.truncated,
     degraded: cutShort.size > 0,
     analyzedAt: new Date().toISOString(),
     claimsVerified,
@@ -755,6 +755,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
       subrequests: budget.snapshot(),
       ignoredLines: (ingested.ignoredLines ?? 0) + segmented.ignoredLines,
       consistencyFailed,
+      ...(ingested.truncated ? { articleTruncated: true, originalLength: ingested.originalLength } : {}),
       ...(creditLimit ? { creditLimit } : {}),
     },
   };
@@ -1165,19 +1166,21 @@ async function ingest(
       sourceUrl: extracted.finalUrl,
       publishedAt: extracted.publishedAt,
       extraction: extracted.via,
-      truncated: false,
+      truncated: extracted.truncated,
+      originalLength: extracted.originalLength,
       opinionSection: extracted.opinionSection === true,
       ignoredLines: extracted.ignoredLines,
     };
   }
 
   let raw = stripPromoItems(stripCredits(normalizeWhitespace(input.text || "")));
-  let truncated = false;
   if (raw.length < LIMITS.minArticleChars) {
     throw new HttpError(400, "Paste a longer article. Very short text cannot be audited.");
   }
+  const originalLength = raw.length;
+  let truncated = false;
   if (raw.length > LIMITS.maxArticleChars) {
-    raw = raw.slice(0, LIMITS.maxArticleChars);
+    raw = truncateAtBoundary(raw, LIMITS.maxArticleChars).text;
     truncated = true;
     warnings.push(`llm: pasted text was truncated to ${LIMITS.maxArticleChars} characters`);
   }
@@ -1189,15 +1192,17 @@ async function ingest(
   if (cleaned.text.length < LIMITS.minArticleChars) {
     throw new HttpError(400, "Paste a longer article. Very short text cannot be audited.");
   }
+  const capped = truncateAtBoundary(cleaned.text, LIMITS.maxArticleChars);
   return {
     title: split.title,
-    text: cleaned.text.slice(0, LIMITS.maxArticleChars),
+    text: capped.text,
     sourceDomain: null,
     sourceUrl: null,
     publishedAt: null,
     extraction: "pasted" as const,
-    truncated,
-    opinionSection: looksLikeOpinionSection(null, split.title, cleaned.text),
+    truncated: truncated || capped.truncated,
+    originalLength,
+    opinionSection: looksLikeOpinionSection(null, split.title, capped.text),
     ignoredLines: cleaned.ignoredLines,
   };
 }
