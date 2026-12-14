@@ -41,6 +41,8 @@ interface Store {
   /** Present on SQLite-backed Durable Objects. Writes inside it commit or roll back together. */
   kv?: SyncKv;
   transactionSync?<T>(closure: () => T): T;
+  /** Present on Durable Object storage. Tests omit it, and the sweep is skipped. */
+  list?<T>(options?: { startAfter?: string; limit?: number }): Promise<Map<string, T>>;
 }
 
 interface SyncIo {
@@ -237,9 +239,31 @@ interface CacheRow {
   exp: number;
 }
 
+/** How many stored rows one request may inspect. */
+export const CACHE_SWEEP_BATCH = 24;
+/** A hot isolate sweeps at most once per minute. */
+export const CACHE_SWEEP_INTERVAL_MS = 60_000;
+
+/** A cache row whose expiry has passed. Rows without an expiry are left alone. */
+export function isExpiredCacheRow(value: unknown, now: number): boolean {
+  if (!value || typeof value !== "object") return false;
+  const exp = (value as { exp?: unknown }).exp;
+  return typeof exp === "number" && Number.isFinite(exp) && exp <= now;
+}
+
+interface CacheCtx {
+  storage: Store;
+  /** Durable Object context. When present, the sweep does not delay the response. */
+  waitUntil?: (promise: Promise<unknown>) => void;
+  now?: () => number;
+}
+
 /** SQLite-backed cache for analysis results, scrapes, searches, and verdicts. */
 export class PipelineCache {
-  constructor(private readonly ctx: { storage: Store }) {}
+  private lastSweepAt = Number.NEGATIVE_INFINITY;
+  private sweepAfter = "";
+
+  constructor(private readonly ctx: CacheCtx) {}
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -247,21 +271,62 @@ export class PipelineCache {
       await this.ctx.storage.get("ping");
       return Response.json({ ok: true });
     }
+    const now = this.ctx.now?.() ?? Date.now();
     if (url.pathname.endsWith("/put")) {
       const body = (await request.json()) as { key?: string; body?: string; ttl?: number };
       if (!body.key || typeof body.body !== "string") return new Response("missing", { status: 400 });
       const ttl = Number.isFinite(body.ttl) && (body.ttl ?? 0) > 0 ? (body.ttl as number) : 86_400;
-      await this.ctx.storage.put<CacheRow>(body.key, { body: body.body, exp: Date.now() + ttl * 1000 });
+      await this.ctx.storage.put<CacheRow>(body.key, { body: body.body, exp: now + ttl * 1000 });
+      await this.scheduleSweep(now);
       return Response.json({ ok: true });
     }
     const key = url.searchParams.get("key") ?? "";
     if (!key) return new Response("missing", { status: 400 });
     const row = await this.ctx.storage.get<CacheRow>(key);
-    if (!row || row.exp <= Date.now()) {
+    if (!row || isExpiredCacheRow(row, now)) {
       if (row) await this.ctx.storage.delete(key);
+      await this.scheduleSweep(now);
       return new Response(null, { status: 404 });
     }
+    await this.scheduleSweep(now);
     return new Response(row.body, { headers: { "content-type": "application/json" } });
+  }
+
+  /**
+   * Bounded delete of expired rows, including pasted article text.
+   * Rate-limited per isolate. A cron would also clear rows while the site is
+   * idle; wrangler triggers are left unchanged, so cleanup rides normal requests.
+   */
+  private async scheduleSweep(now: number): Promise<void> {
+    if (!this.ctx.storage.list) return;
+    if (now - this.lastSweepAt < CACHE_SWEEP_INTERVAL_MS) return;
+    this.lastSweepAt = now;
+    const job = this.sweepExpired(now);
+    if (this.ctx.waitUntil) {
+      this.ctx.waitUntil(job);
+      return;
+    }
+    await job;
+  }
+
+  private async sweepExpired(now: number): Promise<void> {
+    const list = this.ctx.storage.list;
+    if (!list) return;
+    try {
+      const page = await list<CacheRow>({
+        limit: CACHE_SWEEP_BATCH,
+        ...(this.sweepAfter ? { startAfter: this.sweepAfter } : {}),
+      });
+      const expired: string[] = [];
+      for (const [key, row] of page) {
+        if (isExpiredCacheRow(row, now)) expired.push(key);
+      }
+      for (const key of expired) await this.ctx.storage.delete(key);
+      const keys = [...page.keys()];
+      this.sweepAfter = keys.length < CACHE_SWEEP_BATCH ? "" : (keys.at(-1) ?? "");
+    } catch {
+      this.sweepAfter = "";
+    }
   }
 }
 

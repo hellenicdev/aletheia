@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Label } from "../shared/labels";
-import { CLAIM_LIMIT, canCheckRemaining, joinNotice, parseFilter, parseSort, presentLabels, sortClaims, visibleClaims } from "./resultsView";
+import { CLAIM_LIMIT, canCheckRemaining, isUnsourcedVerdict, joinNotice, parseFilter, parseSort, presentLabels, searchNotice, sortClaims, visibleClaims } from "./resultsView";
 
 const labels: Label[] = ["True", "False", "Misleading", "Unverifiable", "Opinion", "Rhetorical", "True"];
 
@@ -50,6 +50,26 @@ describe("results view", () => {
     expect(canCheckRemaining([{ label: "True" }, { label: "Not checked" }])).toBe(true);
     expect(canCheckRemaining([{ label: "True" }])).toBe(false);
     expect(canCheckRemaining([{ label: "Not checked" }], true)).toBe(false);
+  });
+
+  it("marks a factual verdict with no citation and leaves commentary alone", () => {
+    expect(isUnsourcedVerdict({ label: "True", sources: [] })).toBe(true);
+    expect(isUnsourcedVerdict({ label: "False" })).toBe(true);
+    expect(isUnsourcedVerdict({ label: "Misleading", sources: [] })).toBe(true);
+    expect(isUnsourcedVerdict({ label: "Unverifiable", sources: [] })).toBe(true);
+    expect(isUnsourcedVerdict({ label: "True", sources: [{ url: "https://example.com" }] })).toBe(false);
+    expect(isUnsourcedVerdict({ label: "Opinion", sources: [] })).toBe(false);
+    expect(isUnsourcedVerdict({ label: "Personal", sources: [] })).toBe(false);
+    expect(isUnsourcedVerdict({ label: "Rhetorical", sources: [] })).toBe(false);
+    expect(isUnsourcedVerdict({ label: "Not checked", sources: [] })).toBe(false);
+  });
+
+  it("asks for a banner when search was off or unavailable", () => {
+    expect(searchNotice({ searchEnabled: false, searchStatus: { state: "ok" } })).toBe("disabled");
+    expect(searchNotice({ searchEnabled: true, searchStatus: { state: "unavailable" } })).toBe("unavailable");
+    expect(searchNotice({ searchEnabled: true, searchStatus: { state: "partial" } })).toBeNull();
+    expect(searchNotice({ searchEnabled: true, searchStatus: { state: "ok" } })).toBeNull();
+    expect(searchNotice(null)).toBeNull();
   });
 
   it("joins notices into one line and drops blanks", () => {

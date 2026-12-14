@@ -63,6 +63,28 @@ export function visibleClaims<T extends { label: Label }>(
   return { visible: matched.slice(0, CLAIM_LIMIT), total: matched.length };
 }
 
+const FACTUAL_VERDICTS = new Set(["True", "False", "Misleading", "Unverifiable"]);
+
+/** A factual label with nothing cited. Opinion and unchecked claims are not verdicts of this kind. */
+export function isUnsourcedVerdict(segment: { label: string; sources?: readonly unknown[] }): boolean {
+  if (!FACTUAL_VERDICTS.has(segment.label)) return false;
+  return (segment.sources?.length ?? 0) === 0;
+}
+
+/**
+ * Banner for this report. `disabled` is search off. `unavailable` is a failed
+ * search. Uses flags the analysis already stores.
+ */
+export function searchNotice(meta: {
+  searchEnabled?: boolean;
+  searchStatus?: { state?: string } | null;
+} | null | undefined): "disabled" | "unavailable" | null {
+  if (!meta) return null;
+  if (meta.searchStatus?.state === "unavailable") return "unavailable";
+  if (meta.searchEnabled === false) return "disabled";
+  return null;
+}
+
 /** One quiet line. Empty pieces are left out. */
 export function joinNotice(parts: Array<string | null | undefined>): string {
   return parts

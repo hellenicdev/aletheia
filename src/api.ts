@@ -65,8 +65,9 @@ export async function analyzeArticle(
   onStage: (event: StageEvent) => void,
   onPreview?: (article: ArticlePreview) => void,
   stallMs = ANALYSIS_STALL_MS,
+  onCache?: (hit: boolean) => void,
 ): Promise<AnalysisResult> {
-  return readAnalysisStream(`${trimSlash(BACKEND_URL)}/api/analyze`, body, onStage, onPreview, stallMs);
+  return readAnalysisStream(`${trimSlash(BACKEND_URL)}/api/analyze`, body, onStage, onPreview, stallMs, onCache);
 }
 
 /** Checks only claims left "Not checked" and returns the merged report. */
@@ -75,6 +76,7 @@ export async function checkRemainingClaims(
   uiLanguage: "en" | "el",
   onStage: (event: StageEvent) => void = () => {},
   stallMs = ANALYSIS_STALL_MS,
+  onCache?: (hit: boolean) => void,
 ): Promise<AnalysisResult> {
   return readAnalysisStream(
     `${trimSlash(BACKEND_URL)}/api/analyze/remaining`,
@@ -82,6 +84,7 @@ export async function checkRemainingClaims(
     onStage,
     undefined,
     stallMs,
+    onCache,
   );
 }
 
@@ -91,6 +94,7 @@ async function readAnalysisStream(
   onStage: (event: StageEvent) => void,
   onPreview: ((article: ArticlePreview) => void) | undefined,
   stallMs: number,
+  onCache?: (hit: boolean) => void,
 ): Promise<AnalysisResult> {
   const response = await fetch(url, {
     method: "POST",
@@ -119,6 +123,7 @@ async function readAnalysisStream(
       retryAfterSeconds: Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined,
     });
   }
+  onCache?.(response.headers.get("x-aletheia-cache") === "hit");
   if (!response.body) throw new Error("The analysis response was empty.");
 
   const reader = response.body.getReader();

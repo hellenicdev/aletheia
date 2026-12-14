@@ -42,5 +42,14 @@ describe("i18n", () => {
     expect(t("el", "share")).toBe("Κοινοποίηση");
     expect(t("en", "shareCopied")).toBe("Copied!");
     expect(t("el", "shareCopied")).toBe("Αντιγράφηκε!");
+    expect(t("en", "unsourced")).toBe("Unsourced");
+    expect(t("el", "unsourced")).toBe("Χωρίς πηγή");
+    expect(t("en", "searchDisabledBanner")).toContain("Search was off");
+    expect(t("el", "searchDisabledBanner")).toMatch(/[\u0370-\u03FF]/);
+    for (const lang of ["en", "el"] as const) {
+      expect(t(lang, "privacyBody")).toContain("hello@hellenicdev.eu");
+      expect(t(lang, "privacyBody").toLowerCase()).toContain("ko-fi");
+      expect(t(lang, "privacyBody")).toContain("Google Analytics");
+    }
   });
 });

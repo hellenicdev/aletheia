@@ -222,6 +222,27 @@ describe("cached report lookup", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("tells the caller when the analysis stream was a cache hit", async () => {
+    const encoder = new TextEncoder();
+    const payload = { article: { title: "Cached", text: "x".repeat(80) }, segments: [], score: { overall: 70, verdict: "cached" } };
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(`event: result\ndata: ${JSON.stringify(payload)}\n\n`));
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(stream, { status: 200, headers: { "x-aletheia-cache": "hit" } })),
+    );
+    let hit = false;
+    const result = await analyzeArticle({ text: "x".repeat(80), uiLanguage: "en" }, () => {}, undefined, undefined, (value) => {
+      hit = value;
+    });
+    expect(hit).toBe(true);
+    expect(result.score.verdict).toBe("cached");
+  });
+
   it("returns null on a cache miss", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ cached: false }), { status: 200 })));
     expect(await fetchCachedAnalysis("https://example.com/missing", "en")).toBeNull();

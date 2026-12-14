@@ -34,9 +34,75 @@ export function denyAnalytics(gtag?: (...args: unknown[]) => void): void {
   gtag?.("consent", "update", { ...CONSENT_DENIED });
 }
 
+/**
+ * Page view fields with no article URL, pasted text, or claim text.
+ * The query string and hash are dropped, which removes `url` and any other
+ * analysed-article parameter. The path is the pathname alone.
+ */
+export function analyticsPage(href: string): { page_location: string; page_path: string } {
+  try {
+    const url = new URL(href);
+    url.hash = "";
+    url.search = "";
+    return { page_location: url.toString(), page_path: url.pathname };
+  } catch {
+    const bare = href.split(/[?#]/)[0] ?? href;
+    return { page_location: bare, page_path: "/" };
+  }
+}
+
 /** Sent only after analytics consent is granted, so the hit is not a denied ping. */
-export function trackPageView(gtag?: (...args: unknown[]) => void): void {
-  gtag?.("event", "page_view");
+export function trackPageView(gtag?: (...args: unknown[]) => void, href?: string): void {
+  const page = analyticsPage(href ?? (typeof location === "undefined" ? "http://localhost/" : location.href));
+  gtag?.("event", "page_view", { page_location: page.page_location, page_path: page.page_path });
+}
+
+/** Analytics and Ko-fi both wait for Accept. Decline loads neither. */
+export function consentLoads(choice: "accepted" | "declined" | null): { analytics: boolean; kofi: boolean } {
+  const allowed = choice === "accepted";
+  return { analytics: allowed, kofi: allowed };
+}
+
+export function bootstrapConsent(choice: "accepted" | "declined" | null): {
+  showBanner: boolean;
+  analytics: boolean;
+  kofi: boolean;
+} {
+  if (!choice) return { showBanner: true, analytics: false, kofi: false };
+  return { showBanner: false, ...consentLoads(choice) };
+}
+
+export interface ConsentEffects {
+  grant: () => void;
+  deny: () => void;
+  loadAnalytics: () => void;
+  loadKofi: () => void;
+  unloadKofi: () => void;
+}
+
+/** Accept turns analytics and Ko-fi on. Decline turns both off. */
+export function applyConsentChoice(choice: "accepted" | "declined", effects: ConsentEffects): void {
+  const loads = consentLoads(choice);
+  if (loads.analytics) {
+    effects.grant();
+    effects.loadAnalytics();
+  } else {
+    effects.deny();
+  }
+  if (loads.kofi) effects.loadKofi();
+  else effects.unloadKofi();
+}
+
+export interface ConsentHost {
+  Cookiebot?: { renew?: () => void };
+}
+
+/** Cookiebot.renew() when that tool is present. Otherwise the page shows its own banner. */
+export function reopenConsentTool(host: ConsentHost): boolean {
+  const renew = host.Cookiebot?.renew;
+  if (typeof renew !== "function") return false;
+  renew.call(host.Cookiebot);
+  return true;
 }
 
 export function readConsent(storage: Pick<Storage, "getItem"> | null): "accepted" | "declined" | null {
@@ -74,5 +140,6 @@ export function injectGtag(doc: Document, id = GA_MEASUREMENT_ID): void {
 declare global {
   interface Window {
     gtag?: (...args: unknown[]) => void;
+    Cookiebot?: { renew?: () => void };
   }
 }

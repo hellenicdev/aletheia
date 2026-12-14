@@ -75,3 +75,9 @@ export function documentMeta(lang: PageLang, pageBase: string) {
     image: SHARE_IMAGE,
   };
 }
+
+/** Appends the analysis date to the page description used for shares and Open Graph. */
+export function describeShare(description: string, stamp: string | null): string {
+  if (!stamp) return description;
+  return `${description} ${stamp}`;
+}

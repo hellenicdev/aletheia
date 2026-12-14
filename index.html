@@ -71,12 +71,22 @@
         });
       }
       gtag('js', new Date());
+      var aletheiaPage = new URL(location.href);
+      aletheiaPage.hash = '';
+      aletheiaPage.search = '';
       gtag('config', 'G-9FWQFZME3Z', {
         send_page_view: false,
+        page_location: aletheiaPage.toString(),
+        page_path: aletheiaPage.pathname,
         allow_google_signals: false,
         allow_ad_personalization_signals: false
       });
-      if (aletheiaConsent === 'accepted') gtag('event', 'page_view');
+      if (aletheiaConsent === 'accepted') {
+        gtag('event', 'page_view', {
+          page_location: aletheiaPage.toString(),
+          page_path: aletheiaPage.pathname
+        });
+      }
     </script>
   </head>
   <body>
