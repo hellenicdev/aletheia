@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { documentMeta, languageUrl, langSearch, pageLangFromSearch, siteBase } from "./seo";
+import { describeShare, documentMeta, languageUrl, langSearch, pageLangFromSearch, siteBase } from "./seo";
 
 describe("seo", () => {
   it("describes the page in English and Greek", () => {
@@ -21,6 +21,13 @@ describe("seo", () => {
     expect(el.imageAlt).toMatch(/[\u0370-\u03FF]/);
     expect(en.locale).toBe("en_GB");
     expect(el.locale).toBe("el_GR");
+    expect(describeShare(en.description, "Checked 12 Mar 2026, 09:30 UTC.")).toBe(
+      `${en.description} Checked 12 Mar 2026, 09:30 UTC.`,
+    );
+    expect(describeShare(en.description, "Cached result, checked 12 Mar 2026, 09:30 UTC.")).toContain(
+      "Cached result, checked 12 Mar 2026, 09:30 UTC.",
+    );
+    expect(describeShare(en.description, null)).toBe(en.description);
   });
 
   it("uses the production origin on the live host and the preview origin elsewhere", () => {

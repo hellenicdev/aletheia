@@ -80,6 +80,22 @@ export function labelKofiFrames(doc: Document, lang: "en" | "el" = "en"): void {
   }
 }
 
+/** Selectors for the widget script and the nodes it inserts. */
+export const KOFI_REMOVAL_SELECTORS = [
+  `script[data-kofi='${KOFI_PAGE_ID}']`,
+  "script[src*='ko-fi.com']",
+  "[id^='kofi-']",
+  ".floatingchat-container-wrap",
+  ".floatingchat-container-wrap-mobi",
+] as const;
+
+/** Removes a widget that was loaded before the visitor declined. */
+export function removeKofi(doc: { querySelectorAll(selector: string): Iterable<{ remove(): void }> } = document): void {
+  for (const selector of KOFI_REMOVAL_SELECTORS) {
+    for (const node of doc.querySelectorAll(selector)) node.remove();
+  }
+}
+
 export function scheduleKofi(target: Window = window, lang: "en" | "el" = "en"): void {
   const start = () => {
     const idle = target.requestIdleCallback?.bind(target);

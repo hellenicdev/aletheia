@@ -15,3 +15,20 @@ export function formatAnalyzedAt(iso: string, lang: "en" | "el"): string | null 
   const minute = String(date.getUTCMinutes()).padStart(2, "0");
   return `${day} ${month} ${year}, ${hour}:${minute} UTC`;
 }
+
+/**
+ * The date line for a report, a share, or an Open Graph description.
+ * A cache hit says so. A missing timestamp still marks the hit as cached.
+ */
+export function analysisDateLine(
+  iso: string | null | undefined,
+  cached: boolean,
+  lang: "en" | "el",
+  templates: { fresh: string; cached: string; cachedOnly: string },
+): string | null {
+  const when = iso ? formatAnalyzedAt(iso, lang) : null;
+  if (cached && when) return templates.cached.replaceAll("{when}", when);
+  if (when) return templates.fresh.replaceAll("{when}", when);
+  if (cached) return templates.cachedOnly;
+  return null;
+}

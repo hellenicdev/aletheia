@@ -12,16 +12,16 @@ import { renderHighlighted } from "../shared/highlight";
 import { LABELS, type UiLanguage } from "../shared/labels";
 import { partialClaimsNotice } from "../shared/messages";
 import type { AnalysisResult, SearchOutageReason, SegmentResult, StageName } from "../shared/types";
-import { CONSENT_STORAGE_KEY, grantAnalytics, injectGtag, readConsent, scheduleGtag, trackAnalyzeStarted, trackPageView, trackShare } from "./analytics";
-import { formatAnalyzedAt } from "./analyzedAt";
+import { CONSENT_STORAGE_KEY, applyConsentChoice, bootstrapConsent, denyAnalytics, grantAnalytics, injectGtag, readConsent, reopenConsentTool, scheduleGtag, trackAnalyzeStarted, trackPageView, trackShare } from "./analytics";
+import { analysisDateLine } from "./analyzedAt";
 import { AnalysisError, analyzeArticle, checkRemainingClaims, fetchCachedAnalysis, fetchHealth } from "./api";
 import { presentStreamError } from "./errorCopy";
 import { presentLimit } from "./limitCopy";
 import { detectedName, labelHelp, labelName, t, type MessageKey } from "./i18n";
-import { scheduleKofi } from "./kofi";
+import { removeKofi, scheduleKofi } from "./kofi";
 import { presetArticleUrl } from "./presetUrl";
-import { appBaseFromPath, documentMeta, languageUrl, pageLangFromSearch, siteBase } from "./seo";
-import { CLAIM_LIMIT, canCheckRemaining, joinNotice, parseFilter, parseSort, presentLabels, sortClaims, visibleClaims, type ClaimFilter, type ClaimSort } from "./resultsView";
+import { appBaseFromPath, describeShare, documentMeta, languageUrl, pageLangFromSearch, siteBase } from "./seo";
+import { CLAIM_LIMIT, canCheckRemaining, isUnsourcedVerdict, joinNotice, parseFilter, parseSort, presentLabels, searchNotice, sortClaims, visibleClaims, type ClaimFilter, type ClaimSort } from "./resultsView";
 import { buildFixture, fixtureFromSearch, type FixtureId } from "./sample";
 import { prefersWebShare, reportPermalink, scoreBand, shareMessage, shareTarget, writeClipboard, type ShareChannel } from "./share";
 
@@ -52,6 +52,8 @@ const state: {
   shareArticleUrl: string | null;
   reveal: boolean;
   remainingMessage: string | null;
+  /** True when this report was replayed from the cache. */
+  cached: boolean;
 } = {
   lang: "en",
   mode: "paste",
@@ -66,6 +68,7 @@ const state: {
   shareArticleUrl: null,
   reveal: false,
   remainingMessage: null,
+  cached: false,
 };
 
 const mount = document.querySelector<HTMLElement>("#app");
@@ -166,6 +169,7 @@ app.innerHTML = `
         </div>
       </details>
       <section id="report" hidden tabindex="-1" aria-labelledby="score-label">
+        <p class="search-banner" id="search-banner" role="status" hidden></p>
         <p class="visually-hidden" id="report-ready" aria-live="polite"></p>
         <div class="focal">
           <div class="gauge" id="gauge" data-band="mid" role="img">
@@ -259,7 +263,18 @@ app.innerHTML = `
       </section>
     </div>
   </main>
-  <footer class="foot" data-i18n="disclaimer"></footer>
+  <footer class="foot">
+    <p data-i18n="disclaimer"></p>
+    <p class="foot-links">
+      <button type="button" id="privacy-open" data-i18n="privacyLink"></button>
+      <button type="button" id="consent-manage" data-i18n="consentManage"></button>
+    </p>
+    <section class="privacy" id="privacy" hidden aria-labelledby="privacy-title">
+      <h2 id="privacy-title" data-i18n="privacyTitle"></h2>
+      <p data-i18n="privacyBody"></p>
+      <button type="button" id="privacy-close" data-i18n="privacyClose"></button>
+    </section>
+  </footer>
 `;
 
 const $ = <T extends Element>(selector: string) => {
@@ -427,7 +442,7 @@ function setLanguage(lang: UiLanguage) {
   state.lang = lang;
   if (state.sample && state.result) state.result = buildFixture(state.fixtureId ?? "mixed", lang);
   applyI18n();
-  if (storedConsent()) scheduleKofi(window, lang);
+  if (bootstrapConsent(storedConsent()).kofi) scheduleKofi(window, lang);
 }
 
 function setMode(mode: "paste" | "url") {
@@ -677,6 +692,16 @@ function claimCard(segment: SegmentResult): HTMLElement {
   swatch.className = "swatch";
   swatch.setAttribute("aria-hidden", "true");
   pill.append(swatch, document.createTextNode(labelName(state.lang, segment.label)));
+  const marks = document.createElement("div");
+  marks.className = "claim-marks";
+  marks.append(pill);
+  if (isUnsourcedVerdict(segment)) {
+    card.classList.add("is-unsourced");
+    const tag = document.createElement("span");
+    tag.className = "unsourced-tag";
+    tag.textContent = t(state.lang, "unsourced");
+    marks.append(tag);
+  }
   const confidence = document.createElement("span");
   confidence.className = "claim-confidence";
   const percent = Math.round(segment.confidence * 100);
@@ -685,7 +710,7 @@ function claimCard(segment: SegmentResult): HTMLElement {
   confidenceName.textContent = `${t(state.lang, "confidence")} `;
   confidence.append(confidenceName, document.createTextNode(`${percent}%`));
   if (segment.label === "Not checked") confidence.hidden = true;
-  top.append(pill, confidence);
+  top.append(marks, confidence);
   const text = document.createElement("p");
   text.className = "claim-text";
   text.textContent = segment.text;
@@ -797,6 +822,8 @@ function renderScore() {
     verdictEl.classList.remove("is-ready");
     $<HTMLElement>("#notice").hidden = true;
     $<HTMLElement>("#checked-at").hidden = true;
+    $<HTMLElement>("#search-banner").hidden = true;
+    syncReportMeta(null);
     $<HTMLButtonElement>("#refresh-report").hidden = true;
     $<HTMLElement>("#subscores").replaceChildren();
     $<HTMLElement>("#contradictions").replaceChildren();
@@ -849,10 +876,18 @@ function renderScore() {
   const line = joinNotice(noticeParts(result));
   notice.hidden = line.length === 0;
   notice.textContent = line;
-  const when = result.analyzedAt ? formatAnalyzedAt(result.analyzedAt, state.lang) : null;
+  const cached = state.cached && !state.sample;
+  const whenLine = analysisDateLine(result.analyzedAt, cached, state.lang, {
+    fresh: t(state.lang, "analyzedAt"),
+    cached: t(state.lang, "analyzedAtCached"),
+    cachedOnly: t(state.lang, "cachedOnly"),
+  });
   const checked = $<HTMLElement>("#checked-at");
-  checked.hidden = !when;
-  checked.textContent = when ? t(state.lang, "analyzedAt").replaceAll("{when}", when) : "";
+  checked.hidden = !whenLine;
+  checked.textContent = whenLine ?? "";
+  checked.classList.toggle("is-cached", cached);
+  renderSearchBanner(result);
+  syncReportMeta(result);
   const refresh = $<HTMLButtonElement>("#refresh-report");
   refresh.hidden = state.sample;
   refresh.disabled = state.running;
@@ -870,13 +905,54 @@ function renderScore() {
   }
 }
 
+function renderSearchBanner(result: AnalysisResult) {
+  const banner = $<HTMLElement>("#search-banner");
+  const kind = searchNotice(result.meta);
+  if (!kind) {
+    banner.hidden = true;
+    banner.textContent = "";
+    return;
+  }
+  banner.hidden = false;
+  banner.textContent =
+    kind === "disabled" ? t(state.lang, "searchDisabledBanner") : (outageMessage(result) ?? t(state.lang, "searchOutageFailed"));
+}
+
+function dateTemplates(kind: "share" | "og"): { fresh: string; cached: string; cachedOnly: string } {
+  if (kind === "og") {
+    return {
+      fresh: t(state.lang, "ogChecked"),
+      cached: t(state.lang, "ogCached"),
+      cachedOnly: t(state.lang, "ogCachedOnly"),
+    };
+  }
+  return {
+    fresh: t(state.lang, "shareChecked"),
+    cached: t(state.lang, "shareCached"),
+    cachedOnly: t(state.lang, "shareCachedOnly"),
+  };
+}
+
+function syncReportMeta(result: AnalysisResult | null) {
+  const base = siteBase(location.hostname, location.origin, appBaseFromPath(location.pathname));
+  const description = documentMeta(state.lang, base).description;
+  const stamp = result
+    ? analysisDateLine(result.analyzedAt, state.cached && !state.sample, state.lang, dateTemplates("og"))
+    : null;
+  const next = describeShare(description, stamp);
+  setMetaName("description", next);
+  setMetaProperty("og:description", next);
+  setMetaName("twitter:description", next);
+}
+
 function noticeParts(result: AnalysisResult): string[] {
   const parts: string[] = [];
   if (result.meta.model === "sample") parts.push(t(state.lang, "sampleBanner"));
-  const outage = outageMessage(result);
+  const flagged = searchNotice(result.meta);
+  const outage = flagged === "unavailable" ? null : outageMessage(result);
   if (outage) parts.push(outage);
   else if (result.degraded) parts.push(partialClaimsNotice(state.lang, result.claimsVerified, result.claimsTotal));
-  else if (result.meta.searchDegraded) parts.push(t(state.lang, "searchFailedBanner"));
+  else if (!flagged && result.meta.searchDegraded) parts.push(t(state.lang, "searchFailedBanner"));
   if (result.meta.outlet === "satire") parts.push(t(state.lang, "satireBanner"));
   else if (result.meta.outlet === "low-credibility") parts.push(t(state.lang, "lowCredBanner"));
   if (result.meta.articleTruncated) {
@@ -1089,9 +1165,10 @@ function openClaim(id: string) {
   document.getElementById(`claim-${id}`)?.scrollIntoView({ block: "nearest" });
 }
 
-function showReport(result: AnalysisResult, sample: boolean) {
+function showReport(result: AnalysisResult, sample: boolean, cached = false) {
   state.result = result;
   state.sample = sample;
+  state.cached = cached && !sample;
   state.running = false;
   state.claimFilter = "all";
   state.showAllClaims = false;
@@ -1119,6 +1196,7 @@ function returnToInput() {
   state.showAllClaims = false;
   state.fixtureId = null;
   state.shareArticleUrl = null;
+  state.cached = false;
   $<HTMLElement>("#report-ready").textContent = "";
   showError(null);
   closeShare();
@@ -1152,10 +1230,19 @@ async function runRemaining() {
   state.remainingMessage = null;
   renderRemaining();
   try {
-    const result = await checkRemainingClaims(prior, state.lang, (event) => setStage(event.stage, event.status, event.done, event.total));
+    let cached = false;
+    const result = await checkRemainingClaims(
+      prior,
+      state.lang,
+      (event) => setStage(event.stage, event.status, event.done, event.total),
+      undefined,
+      (hit) => {
+        cached = hit;
+      },
+    );
     state.remainingMessage = null;
     state.running = false;
-    showReport(result, false);
+    showReport(result, false, cached);
   } catch (error) {
     state.running = false;
     state.result = prior;
@@ -1229,14 +1316,19 @@ async function runAnalysis(refresh = false) {
   startElapsed();
 
   try {
+    let cached = false;
     const result = await analyzeArticle(
       payload,
       (event) => setStage(event.stage, event.status, event.done, event.total),
       showPreview,
+      undefined,
+      (hit) => {
+        cached = hit;
+      },
     );
     for (const stage of STAGES) stageMemory[stage] = "done";
     stopElapsed();
-    showReport(result, false);
+    showReport(result, false, cached);
   } catch (error) {
     state.running = false;
     stopElapsed();
@@ -1339,18 +1431,38 @@ function rememberConsent(choice: "accepted" | "declined") {
   } catch {
     /* Storage can be blocked. The choice still applies to this visit. */
   }
-  if (choice === "accepted") {
-    grantAnalytics(window.gtag);
-    trackPageView(window.gtag);
-    injectGtag(document);
-  }
+  applyConsentChoice(choice, {
+    grant: () => grantAnalytics(window.gtag),
+    deny: () => denyAnalytics(window.gtag),
+    loadAnalytics: () => {
+      trackPageView(window.gtag, location.href);
+      injectGtag(document);
+    },
+    loadKofi: () => scheduleKofi(window, state.lang),
+    unloadKofi: () => removeKofi(document),
+  });
   $<HTMLElement>("#consent").hidden = true;
-  scheduleKofi(window, state.lang);
   focusAfterConsent();
 }
 
 $<HTMLButtonElement>("#consent-accept").addEventListener("click", () => rememberConsent("accepted"));
 $<HTMLButtonElement>("#consent-decline").addEventListener("click", () => rememberConsent("declined"));
+$<HTMLButtonElement>("#consent-manage").addEventListener("click", () => {
+  if (reopenConsentTool(window)) return;
+  const banner = $<HTMLElement>("#consent");
+  banner.hidden = false;
+  banner.scrollIntoView({ block: "nearest" });
+  $<HTMLButtonElement>("#consent-decline").focus();
+});
+$<HTMLButtonElement>("#privacy-open").addEventListener("click", () => {
+  const panel = $<HTMLElement>("#privacy");
+  panel.hidden = false;
+  $<HTMLButtonElement>("#privacy-close").focus();
+});
+$<HTMLButtonElement>("#privacy-close").addEventListener("click", () => {
+  $<HTMLElement>("#privacy").hidden = true;
+  $<HTMLButtonElement>("#privacy-open").focus();
+});
 
 const shareButton = $<HTMLButtonElement>("#share-button");
 const shareMenu = $<HTMLElement>("#share-menu");
@@ -1379,8 +1491,8 @@ function currentShare() {
           : band === "cannot-assess"
             ? "bandCannot"
             : "bandProvisional";
-  const when = result?.analyzedAt ? formatAnalyzedAt(result.analyzedAt, state.lang) : null;
-  const checked = when ? t(state.lang, "shareChecked").replaceAll("{when}", when) : "";
+  const checked =
+    analysisDateLine(result?.analyzedAt, state.cached && !state.sample, state.lang, dateTemplates("share")) ?? "";
   const text =
     score == null
       ? `${t(state.lang, "shareTextCannot")}${checked}`
@@ -1539,7 +1651,13 @@ document.addEventListener("pointerdown", (event) => {
 $<HTMLElement>("#share-backdrop").addEventListener("click", () => closeShare());
 
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && !shareMenu.hidden) closeShare(true);
+  if (event.key !== "Escape") return;
+  if (!shareMenu.hidden) closeShare(true);
+  const privacy = $<HTMLElement>("#privacy");
+  if (!privacy.hidden) {
+    privacy.hidden = true;
+    $<HTMLButtonElement>("#privacy-open").focus();
+  }
 });
 
 const params = new URLSearchParams(location.search);
@@ -1555,14 +1673,11 @@ const aligned = languageUrl(location.pathname, location.search, state.lang);
 if ((params.get("lang") === "el" || params.get("lang") === "en") && aligned !== `${location.pathname}${location.search}`) {
   location.replace(`${aligned}${location.hash}`);
 } else {
-  const consentChoice = storedConsent();
-  if (!consentChoice) {
-    $<HTMLElement>("#consent").hidden = false;
-  } else {
-    scheduleKofi(window, state.lang);
-  }
+  const boot = bootstrapConsent(storedConsent());
+  if (boot.showBanner) $<HTMLElement>("#consent").hidden = false;
+  else if (boot.kofi) scheduleKofi(window, state.lang);
   applyI18n();
-  if (consentChoice === "accepted") scheduleGtag();
+  if (boot.analytics) scheduleGtag();
   void fetchHealth().then((health) => {
     healthKind = !health ? "down" : health.searchConfigured ? "search" : "nosearch";
     healthDetail = health ? [health.model, health.searchProvider].filter(Boolean).join(" · ") : "";
@@ -1576,7 +1691,7 @@ if ((params.get("lang") === "el" || params.get("lang") === "en") && aligned !== 
     urlInput.value = preset;
     state.shareArticleUrl = preset;
     void fetchCachedAnalysis(preset, state.lang).then((cached) => {
-      if (cached) showReport(cached, false);
+      if (cached) showReport(cached, false, true);
     });
   } else if (fixture) void runFixture(fixture, params.get("instant") === "1");
 }

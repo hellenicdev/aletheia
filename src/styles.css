@@ -592,7 +592,22 @@ input::placeholder {
   font-size: 13px;
 }
 
+.checked-at.is-cached { color: var(--muted); }
+
 .checked-at[hidden] { display: none; }
+
+.search-banner {
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid rgba(227, 179, 65, 0.55);
+  border-radius: 12px;
+  background: rgba(227, 179, 65, 0.12);
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+.search-banner[hidden] { display: none; }
 
 .share-backdrop {
   position: fixed;
@@ -801,6 +816,27 @@ input::placeholder {
   justify-content: space-between;
   gap: 8px;
   align-items: center;
+}
+
+.claim-marks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.claim-card.is-unsourced {
+  background: rgba(227, 179, 65, 0.1);
+  box-shadow: inset 3px 0 0 var(--misleading);
+}
+
+.unsourced-tag {
+  color: var(--misleading);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
 .pill {
@@ -1023,6 +1059,58 @@ input::placeholder {
   padding-left: 32px;
   color: var(--faint);
   font-size: 13px;
+}
+
+.foot p { margin: 0; }
+
+.foot-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 8px;
+}
+
+.foot-links button {
+  min-height: 44px;
+  padding: 8px 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.privacy {
+  margin-top: 8px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  color: var(--text);
+  background: #10151c;
+}
+
+.privacy[hidden] { display: none; }
+
+.privacy h2 {
+  margin: 0 0 8px;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.privacy p {
+  margin: 0 0 12px;
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.privacy button {
+  min-height: 44px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--text);
 }
 
 .limits-note {
