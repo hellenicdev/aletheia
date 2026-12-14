@@ -130,6 +130,8 @@ export class TavilyCredits {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname.endsWith("/xbot-lock")) return this.xbotLock(request);
+    if (url.pathname.endsWith("/xbot-unlock")) return this.xbotUnlock(request);
     if (url.pathname.endsWith("/xbot-optout")) return this.xbotOptOut(request);
     if (url.pathname.endsWith("/xbot")) return this.xbot(request);
     if (request.method === "GET") {
@@ -221,6 +223,68 @@ export class TavilyCredits {
     if (!synced) await this.ctx.storage.put("xbot_optout", ids);
     return Response.json({ ok: true });
   }
+
+  /**
+   * One lease for the mention cron. Check and set happen in one storage
+   * transaction so two overlapping runs cannot both acquire it. The same
+   * TavilyCredits object, key `xbot_lock`. No new Durable Object.
+   */
+  private xbotLock(request: Request): Promise<Response> {
+    if (request.method !== "POST") return Promise.resolve(new Response("method", { status: 405 }));
+    return request.json().then((raw) => {
+      const body = raw as { owner?: unknown; now?: unknown; ttlMs?: unknown };
+      const owner = typeof body.owner === "string" ? body.owner : "";
+      const now = typeof body.now === "number" ? body.now : Date.now();
+      const ttlMs = typeof body.ttlMs === "number" && body.ttlMs > 0 ? body.ttlMs : 180_000;
+      if (!owner) return new Response("missing", { status: 400 });
+      return this.editLock((current) => {
+        if (current && current.until > now && current.owner !== owner) {
+          return { next: current, result: { acquired: false, until: current.until } };
+        }
+        const next = { owner, until: now + ttlMs };
+        return { next, result: { acquired: true, until: next.until } };
+      });
+    });
+  }
+
+  private xbotUnlock(request: Request): Promise<Response> {
+    if (request.method !== "POST") return Promise.resolve(new Response("method", { status: 405 }));
+    return request.json().then((raw) => {
+      const owner = typeof (raw as { owner?: unknown }).owner === "string" ? (raw as { owner: string }).owner : "";
+      if (!owner) return new Response("missing", { status: 400 });
+      return this.editLock((current) => {
+        if (!current || current.owner !== owner) return { next: current, result: { ok: true } };
+        return { next: null, result: { ok: true } };
+      });
+    });
+  }
+
+  private async editLock(
+    run: (current: RunLock | null) => { next: RunLock | null; result: { acquired?: boolean; until?: number; ok?: boolean } },
+  ): Promise<Response> {
+    const synced = runSync(this.ctx.storage, (io) => {
+      const current = io.get<RunLock>("xbot_lock") ?? null;
+      const edited = run(current);
+      if (edited.next) io.put("xbot_lock", edited.next);
+      else io.delete("xbot_lock");
+      return edited.result;
+    });
+    if (synced) return Response.json(synced);
+    let result: { acquired?: boolean; until?: number; ok?: boolean } = { ok: false };
+    await this.ctx.storage.transaction(async (txn) => {
+      const current = (await txn.get<RunLock>("xbot_lock")) ?? null;
+      const edited = run(current);
+      if (edited.next) await txn.put("xbot_lock", edited.next);
+      else await txn.delete("xbot_lock");
+      result = edited.result;
+    });
+    return Response.json(result);
+  }
+}
+
+interface RunLock {
+  owner: string;
+  until: number;
 }
 
 function uniqueIds(ids: string[]): string[] {

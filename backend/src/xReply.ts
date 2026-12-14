@@ -1,10 +1,13 @@
 import type { Label } from "../../shared/labels";
 import { KOFI_PAGE_URL } from "../../shared/kofiPage";
-import type { AnalysisResult, SegmentResult } from "../../shared/types";
+import { scoreBand, type ScoreBand } from "../../shared/scoreBand";
+import type { AnalysisResult } from "../../shared/types";
 
 const SCALE = 100;
 const URL_UNITS = 23 * SCALE;
 const URL_PATTERN = /https?:\/\/[^\s]+/gi;
+const CLAIM_URL = /\b(?:https?:\/\/|www\.)\S+/gi;
+const CLAIM_MENTION = /@[A-Za-z0-9_]+/g;
 
 /** twitter-text v3: most BMP text is 1, the rest is 2, and each URL is 23. */
 export function weightedLength(text: string): number {
@@ -42,18 +45,44 @@ export function reportUrl(articleUrl: string, lang: "en" | "el"): string {
   return `${base}?url=${encodeURIComponent(articleUrl)}`;
 }
 
-/** Same first page of claims the site shows before "Show all". */
-const MAX_CLAIMS = 6;
+/**
+ * Drops @handles and links from any claim-derived text so a reply cannot tag
+ * someone or repeat an article URL. The report link is added separately.
+ */
+export function neutraliseClaimText(text: string): string {
+  return text.replace(CLAIM_URL, " ").replace(CLAIM_MENTION, " ").replace(/\s+/g, " ").trim();
+}
 
-const CLAIM_MARK: Record<Label, string> = {
-  True: "✅",
-  False: "❌",
-  Misleading: "⚠️",
-  Unverifiable: "❔",
-  "Not checked": "–",
-  Opinion: "💬",
-  Personal: "👤",
-  Rhetorical: "📣",
+const BAND_LABEL: Record<"en" | "el", Record<ScoreBand, string>> = {
+  en: {
+    high: "High",
+    mid: "Mixed",
+    low: "Low",
+    provisional: "Provisional",
+    "cannot-assess": "Cannot assess",
+  },
+  el: {
+    high: "Υψηλή",
+    mid: "Μεικτή",
+    low: "Χαμηλή",
+    provisional: "Προσωρινή",
+    "cannot-assess": "Χωρίς αξιολόγηση",
+  },
+};
+
+const COUNT_LABEL: Record<"en" | "el", Record<"True" | "False" | "Misleading" | "Unverifiable", [string, string]>> = {
+  en: {
+    True: ["true", "true"],
+    False: ["false", "false"],
+    Misleading: ["misleading", "misleading"],
+    Unverifiable: ["unverifiable", "unverifiable"],
+  },
+  el: {
+    True: ["αληθής", "αληθείς"],
+    False: ["ψευδής", "ψευδείς"],
+    Misleading: ["παραπλανητικός", "παραπλανητικοί"],
+    Unverifiable: ["μη επαληθεύσιμος", "μη επαληθεύσιμοι"],
+  },
 };
 
 const DISCLOSURE = {
@@ -67,18 +96,15 @@ export function optOutFooter(lang: "en" | "el"): string {
   return DISCLOSURE[lang];
 }
 
+/**
+ * Verdict line plus a count of labels. Article sentences are not copied.
+ * The only article link is the Aletheia report URL in the tail.
+ */
 export function formatMentionReply(result: AnalysisResult, articleUrl: string, lang: "en" | "el"): string {
-  const tail = replyTail(articleUrl, lang);
-  const verdict = verdictLine(result, lang);
-  const claims = topClaims(result);
-  const room = 280 - weightedLength(`${verdict}\n`) - weightedLength(`\n${tail}`);
-  let count = claims.length;
-  while (count > 0) {
-    const block = fitClaims(claims.slice(0, count), room);
-    if (block) return `${verdict}\n${block}\n${tail}`;
-    count -= 1;
-  }
-  return clipMentionText(verdict, tail);
+  const summary = neutraliseClaimText(countSummary(result, lang));
+  const head = verdictLine(result, lang);
+  const body = summary ? `${head}\n${summary}` : head;
+  return clipMentionText(body, replyTail(articleUrl, lang));
 }
 
 /** Shortens the summary. The tail (report link, credits, and disclosure) is kept whole. */
@@ -109,6 +135,10 @@ export function stopReply(lang: "en" | "el"): string {
     : "Done, I won't reply to you again. Reply start to undo.";
 }
 
+export function failedAnalysisReply(lang: "en" | "el"): string {
+  return lang === "el" ? "Δεν μπόρεσα να το αναλύσω." : "Couldn't analyse this.";
+}
+
 function replyTail(articleUrl: string, lang: "en" | "el"): string {
   const report = lang === "el" ? "Πλήρης αναφορά" : "Full report";
   return [
@@ -125,75 +155,38 @@ function joinReply(summary: string, tail: string): string {
 
 function verdictLine(result: AnalysisResult, lang: "en" | "el"): string {
   const overall = result.score.overall;
-  const assessment =
-    result.score.assessment ??
-    (overall == null ? "cannot-assess" : result.provisional ? "provisional" : "final");
-  if (assessment === "cannot-assess" || overall == null) {
-    return lang === "el" ? "Δεν μπορεί να αξιολογηθεί" : "Cannot assess";
+  const assessment = result.score.assessment;
+  const cannot = assessment === "cannot-assess" || overall == null;
+  // Either flag wins. A provisional 60+ must not fall through to a positive band.
+  const provisional = !cannot && (assessment === "provisional" || result.provisional === true);
+  const band = scoreBand(cannot ? null : overall, provisional);
+  const label = BAND_LABEL[lang][band];
+  if (band === "cannot-assess" || overall == null) return label;
+  return `${label}, ${overall}/100`;
+}
+
+function countSummary(result: AnalysisResult, lang: "en" | "el"): string {
+  const counts = verdictCounts(result);
+  const parts: string[] = [];
+  for (const label of ["True", "False", "Misleading", "Unverifiable"] as const) {
+    const count = counts[label];
+    if (!count) continue;
+    const [one, many] = COUNT_LABEL[lang][label];
+    parts.push(`${count} ${count === 1 ? one : many}`);
   }
-  if (assessment === "provisional") {
-    return lang === "el" ? `Προσωρινό, ${overall}/100` : `Provisional, ${overall}/100`;
+  return parts.join(", ");
+}
+
+function verdictCounts(result: AnalysisResult): Record<Label, number> {
+  const segments = (result.segments ?? []).filter((segment) => {
+    if (segment.label === "Not checked") return false;
+    return neutraliseClaimText(segment.text ?? "").length > 0;
+  });
+  if (segments.length > 0) {
+    const counts = { ...(result.score.counts ?? {}) } as Record<Label, number>;
+    for (const label of Object.keys(counts) as Label[]) counts[label] = 0;
+    for (const segment of segments) counts[segment.label] = (counts[segment.label] ?? 0) + 1;
+    return counts;
   }
-  return `${band(overall, lang)}, ${overall}/100`;
-}
-
-function band(score: number, lang: "en" | "el"): string {
-  if (lang === "el") {
-    if (score >= 60) return "Κυρίως αξιόπιστο";
-    if (score >= 40) return "Μεικτό";
-    return "Αδύναμο";
-  }
-  if (score >= 60) return "Mostly reliable";
-  if (score >= 40) return "Mixed";
-  return "Weak";
-}
-
-function topClaims(result: AnalysisResult): SegmentResult[] {
-  return result.segments
-    .map((segment, index) => ({ segment, index }))
-    .filter(({ segment }) => segment.label !== "Not checked")
-    .filter(({ segment }) => segment.text.replace(/\s+/g, " ").trim().length > 0)
-    .sort((a, b) => a.segment.start - b.segment.start || a.index - b.index)
-    .slice(0, MAX_CLAIMS)
-    .map(({ segment }) => segment);
-}
-
-function fitClaims(claims: SegmentResult[], room: number): string | null {
-  if (room < 0) return null;
-  const longest = claims.reduce((max, claim) => Math.max(max, [...flatten(claim.text)].length), 1);
-  let low = 0;
-  let high = longest;
-  let best: string | null = null;
-  while (low <= high) {
-    const mid = (low + high) >> 1;
-    const block = claims.map((claim) => claimLine(claim, mid)).join("\n");
-    if (weightedLength(block) <= room) {
-      best = block;
-      low = mid + 1;
-    } else {
-      high = mid - 1;
-    }
-  }
-  return best;
-}
-
-function claimLine(segment: SegmentResult, maxChars: number): string {
-  return `${CLAIM_MARK[segment.label]} ${shorten(segment.text, maxChars)}`;
-}
-
-function shorten(text: string, maxChars: number): string {
-  const flat = flatten(text);
-  const chars = [...flat];
-  if (chars.length <= maxChars) return flat;
-  let end = Math.max(0, maxChars);
-  if (end < chars.length && chars[end] !== " ") {
-    const space = chars.slice(0, end).join("").lastIndexOf(" ");
-    if (space > 0) end = space;
-  }
-  const cut = chars.slice(0, end).join("").trimEnd();
-  return cut ? `${cut}…` : "…";
-}
-
-function flatten(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
+  return result.score.counts ?? ({} as Record<Label, number>);
 }
