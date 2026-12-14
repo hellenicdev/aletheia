@@ -164,6 +164,13 @@ export interface AnalysisResult {
     /** Lines removed as page navigation or related headlines. Absent on older payloads. */
     ignoredLines?: number;
     /**
+     * True when the article text was cut at the character cap.
+     * Absent on reports produced before this field existed.
+     */
+    articleTruncated?: boolean;
+    /** Character length of the article text before that cap. */
+    originalLength?: number;
+    /**
      * True when the contradiction check did not finish. Absent on older payloads.
      * A finished check is false.
      */

@@ -46,6 +46,18 @@ const ABBREVIATIONS = new Set([
   "co",
   "corp",
   "dept",
+  "jan",
+  "feb",
+  "mar",
+  "apr",
+  "jun",
+  "jul",
+  "aug",
+  "sep",
+  "sept",
+  "oct",
+  "nov",
+  "dec",
   "κ",
   "κα",
   "κος",
@@ -57,16 +69,55 @@ const ABBREVIATIONS = new Set([
   "αρ",
   "π.χ",
   "κ.λπ",
+  "κ.ά",
+  "κ.α",
+  "δισ",
+  "εκατ",
+  "χιλ",
+  "ιαν",
+  "φεβ",
+  "μαρ",
+  "απρ",
+  "ιουν",
+  "ιουλ",
+  "αυγ",
+  "σεπ",
+  "σεπτ",
+  "οκτ",
+  "νοε",
+  "δεκ",
 ]);
 
+function tokenBeforePeriod(text: string, periodIndex: number): string {
+  return text.slice(0, periodIndex).match(/[\p{L}.]+$/u)?.[0]?.toLowerCase() ?? "";
+}
+
 function isAbbreviation(text: string, periodIndex: number): boolean {
-  const before = text.slice(0, periodIndex);
-  const token = before.match(/[\p{L}.]+$/u)?.[0]?.toLowerCase() ?? "";
+  const token = tokenBeforePeriod(text, periodIndex);
   if (!token) return false;
   if (token.replace(/\./g, "").length === 1) return true;
   if (ABBREVIATIONS.has(token.replace(/\.$/, ""))) return true;
-  if (/^([a-zα-ω]\.)+[a-zα-ω]$/i.test(token)) return true;
+  if (/^([a-zα-ω]\.)+[a-zα-ω]$/iu.test(token)) return true;
   return false;
+}
+
+/**
+ * "US." and "UK." end a sentence when the next word is capitalised.
+ * "U.S." and "Mr. Smith" do not: the dotted form and the title stay inside the sentence.
+ */
+function bareAcronymEndsSentence(text: string, periodIndex: number): boolean {
+  const token = tokenBeforePeriod(text, periodIndex);
+  if (!token || token.includes(".")) return false;
+  if (token !== "us" && token !== "uk") return false;
+  return nextWordIsCapital(text, periodIndex);
+}
+
+function nextWordIsCapital(text: string, periodIndex: number): boolean {
+  let cursor = periodIndex + 1;
+  while (cursor < text.length && "\"'”’)]".includes(text[cursor])) cursor += 1;
+  while (cursor < text.length && /\s/u.test(text[cursor])) cursor += 1;
+  if (cursor >= text.length) return false;
+  return /\p{Lu}/u.test(text[cursor]);
 }
 
 /** Deterministic sentence spans. The model classifies these; it does not copy the article. */
@@ -126,7 +177,7 @@ function isBoundary(text: string, index: number): boolean {
   if (ch === ".") {
     if (/\d/.test(text[index - 1] ?? "") && /\d/.test(text[index + 1] ?? "")) return false;
     if (!followedByBreak(text, index)) return false;
-    if (isAbbreviation(text, index)) return false;
+    if (isAbbreviation(text, index) && !bareAcronymEndsSentence(text, index)) return false;
     return true;
   }
   if ((ch === ";" || ch === "\u037E") && looksLikeGreekQuestion(text, index)) {
@@ -174,6 +225,49 @@ function isFragment(value: string): boolean {
   if (/^(?:https?:\/\/|www\.)/i.test(text)) return true;
   if (/^[\w.-]+\.(?:gr|com|org|net|uk|eu)$/i.test(text)) return true;
   return false;
+}
+
+/** True when the character at `index` ends a sentence. */
+export function isSentenceBoundary(text: string, index: number): boolean {
+  return isBoundary(text, index);
+}
+
+/**
+ * Cut `text` at the character cap on a sentence end, or on a word break when
+ * no sentence end sits in the latter half of the window.
+ */
+export function truncateAtBoundary(
+  text: string,
+  maxChars: number,
+): { text: string; truncated: boolean; originalLength: number } {
+  const originalLength = text.length;
+  if (maxChars < 1 || originalLength <= maxChars) {
+    return { text, truncated: false, originalLength };
+  }
+  const window = text.slice(0, maxChars);
+  const minKeep = Math.min(window.length, Math.max(40, Math.floor(maxChars * 0.5)));
+  let cut = -1;
+  for (let index = window.length - 1; index >= minKeep; index -= 1) {
+    if (isSentenceBoundary(window, index)) {
+      cut = index + 1;
+      break;
+    }
+  }
+  if (cut < 0) {
+    for (let index = window.length - 1; index >= 0; index -= 1) {
+      if (/\s/u.test(window[index])) {
+        cut = index;
+        break;
+      }
+    }
+  }
+  if (cut < 1) cut = window.length;
+  const trimmed = window.slice(0, cut).replace(/\s+$/u, "");
+  return {
+    text: trimmed.length > 0 ? trimmed : window.trimEnd(),
+    truncated: true,
+    originalLength,
+  };
 }
 
 function pushSpan(text: string, spans: TextSpan[], start: number, end: number) {

@@ -1,10 +1,11 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { pageUnreadMessage } from "../../shared/messages";
+import { notArticleMessage, pageUnreadMessage } from "../../shared/messages";
 import { createSubrequestBudget, trackFetch } from "../src/budget";
 import { clearSearchCache, createProviderGate } from "../src/firecrawl";
-import { extractArticle, fetchArticle } from "../src/extract";
+import { decodeHtmlBytes, extractArticle, fetchArticle } from "../src/extract";
 import { HttpError } from "../src/errors";
+import { LIMITS } from "../src/limits";
 
 const html = `<!doctype html>
 <html>
@@ -210,6 +211,92 @@ describe("extractArticle", () => {
     expect(page.text).not.toContain("newsletter");
     expect(page.text).not.toContain("harbour wall");
     expect(page.text).not.toContain("politics");
+  });
+
+  it("reads JSON-LD before scripts are stripped and the first time inside the article", () => {
+    const page = extractArticle(
+      `<html><head>
+        <script>secretcookie</script>
+        <script type="application/ld+json">{"@type":"NewsArticle","headline":"Harbour deal","datePublished":"2026-04-02T08:00:00.000Z","author":{"@type":"Person","name":"Eleni Papa"},"articleBody":"The council voted 7 to 2 and published the full minutes for residents of the harbour district on Thursday morning."}</script>
+      </head>
+      <body class="home wp-singular right-sidebar">
+        <header><time datetime="2010-01-01T00:00:00.000Z">old header</time></header>
+        <aside class="sidebar"><time datetime="1999-01-01T00:00:00.000Z">sidebar</time><p>A related harbour story that should not set the date or the body of this page at all.</p></aside>
+        <article><p>Short.</p></article>
+      </body></html>`,
+      "https://news.example/harbour-deal",
+    );
+    expect(page.title).toBe("Harbour deal");
+    expect(page.byline).toBe("Eleni Papa");
+    expect(page.publishedAt).toBe("2026-04-02T08:00:00.000Z");
+    expect(page.text).toContain("voted 7 to 2");
+    expect(page.text).not.toContain("secretcookie");
+    expect(page.text).not.toContain("related harbour");
+
+    const dated = extractArticle(
+      `<body class="right-sidebar">
+        <header><time datetime="2010-01-01T00:00:00.000Z">header</time></header>
+        <article>
+          <time datetime="2024-06-01T12:00:00.000Z">June</time>
+          <p>The council voted 7 to 2 and published the full minutes for residents of the harbour district.</p>
+          <time datetime="2024-07-01T12:00:00.000Z">updated</time>
+        </article>
+        <footer><time datetime="1999-01-01T00:00:00.000Z">old</time></footer>
+      </body>`,
+      "https://news.example/sidebar-body",
+    );
+    expect(dated.publishedAt).toBe("2024-06-01T12:00:00.000Z");
+    expect(dated.text).toContain("voted 7 to 2");
+  });
+
+  it("does not skip a page whose body class is right-sidebar", () => {
+    const page = extractArticle(
+      `<body class="home wp-singular right-sidebar">
+        <div class="sidebar"><p>World editors recommend more stories from the politics desk and the business desk today.</p></div>
+        <article><p>The council voted 7 to 2 and published the full minutes for residents of the harbour district.</p></article>
+      </body>`,
+      "https://news.example/wp-sidebar",
+    );
+    expect(page.text).toContain("voted 7 to 2");
+    expect(page.text).not.toContain("politics desk");
+  });
+
+  it("rejects a paywall teaser and a consent wall", () => {
+    expect(() =>
+      extractArticle(
+        `<article><p>The council voted 7 to 2 yesterday.</p><p>Subscribe to continue reading this article and the minutes that followed.</p></article>`,
+        "https://news.example/paywall",
+      ),
+    ).toThrow(notArticleMessage("en"));
+
+    expect(() =>
+      extractArticle(
+        `<body><p>We use cookies and similar technologies on this site. Accept all cookies to continue. Manage consent preferences before reading anything else here today.</p></body>`,
+        "https://news.example/consent",
+      ),
+    ).toThrow(/not an article/);
+
+    const real = extractArticle(
+      `<body>
+        <div class="cookie-banner">We use cookies and similar technologies. Accept all cookies to continue browsing this page today.</div>
+        <article><p>${"The council voted 7 to 2 and published the full minutes for residents of the harbour district. ".repeat(12)}</p></article>
+      </body>`,
+      "https://news.example/with-banner",
+    );
+    expect(real.text).toContain("voted 7 to 2");
+  });
+
+  it("truncates a long article at a sentence boundary and reports the original length", () => {
+    const sentence = "The council voted 7 to 2 and published the full minutes for residents of the harbour district. ";
+    const page = extractArticle(
+      `<article><p>${sentence.repeat(200)}</p></article>`,
+      "https://news.example/long",
+    );
+    expect(page.truncated).toBe(true);
+    expect(page.originalLength).toBeGreaterThan(LIMITS.maxArticleChars);
+    expect(page.text.length).toBeLessThanOrEqual(LIMITS.maxArticleChars);
+    expect(page.text.endsWith(".")).toBe(true);
+    expect(page.text.endsWith("district.")).toBe(true);
   });
 
   it("rejects a Cloudflare challenge page", () => {
@@ -487,6 +574,73 @@ describe("fetchArticle", () => {
     const page = await fetchArticle("https://www.kathimerini.gr/politics/long", fetchImpl);
     expect(page.text).toContain("voted 7 to 2");
     expect(sent).toBeLessThan(4_600_000);
+  });
+
+  it("decodes a windows-1253 Greek page from the header and from meta", async () => {
+    const bytes = readFileSync(new URL("./fixtures/greek-windows-1253.html", import.meta.url));
+    expect(new TextDecoder("utf-8").decode(bytes)).not.toContain("Θεσσαλονίκης");
+    expect(decodeHtmlBytes(bytes, "text/html; charset=windows-1253")).toContain("Θεσσαλονίκης");
+    expect(decodeHtmlBytes(bytes, "text/html")).toContain("Θεσσαλονίκης");
+    expect(decodeHtmlBytes(bytes, "text/html; charset=not-a-charset")).not.toContain("Θεσσαλονίκης");
+
+    const utf8 = new TextEncoder().encode(
+      `<html><head><meta charset="windows-1253"><title>Λιμάνι</title></head><body><article><p>Η κυβέρνηση ανακοίνωσε συμφωνία για το λιμάνι της Θεσσαλονίκης και τα τέλη ελλιμενισμού των πλοίων.</p></article></body></html>`,
+    );
+    expect(decodeHtmlBytes(utf8, "text/html; charset=utf-8")).toContain("Θεσσαλονίκης");
+
+    const fetchImpl: typeof fetch = async () =>
+      new Response(bytes, { status: 200, headers: { "content-type": "text/html; charset=windows-1253" } });
+    const page = await fetchArticle("https://www.kathimerini.gr/politics/limani", fetchImpl);
+    expect(page.via).toBe("local");
+    expect(page.title).toContain("λιμάνι");
+    expect(page.text).toContain("Θεσσαλονίκης");
+    expect(page.text).not.toContain("\uFFFD");
+  });
+
+  it("does not fact-check a paywall teaser or a consent page", async () => {
+    const paywall = `<article><p>The council voted 7 to 2 yesterday.</p><p>Subscribe to continue reading this article and the full minutes.</p></article>`;
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      calls.push(String(input));
+      return new Response(paywall, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+    };
+    await expect(
+      fetchArticle(
+        "https://news.example/paywall",
+        fetchImpl,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        "el",
+        undefined,
+        "tavily-test-key",
+      ),
+    ).rejects.toThrow(notArticleMessage("el"));
+    expect(calls.some((url) => url.includes("tavily.com"))).toBe(false);
+
+    const consent = `<body><div class="cookie-consent"><p>We use cookies. Accept all cookies to continue.</p></div></body>`;
+    await expect(
+      fetchArticle("https://news.example/consent", async () =>
+        new Response(consent, { status: 200, headers: { "content-type": "text/html" } }),
+      ),
+    ).rejects.toThrow(notArticleMessage("en"));
+  });
+
+  it("keeps JSON-LD after direct fetch strips other scripts", async () => {
+    const html = `<html><head>
+      <script>secretcookie</script>
+      <script type="application/ld+json">{"@type":"NewsArticle","headline":"Harbour deal","datePublished":"2026-04-02T08:00:00.000Z","author":{"name":"Eleni Papa"},"articleBody":"The council voted 7 to 2 and published the full minutes for residents of the harbour district on Thursday morning."}</script>
+    </head><body class="right-sidebar"><article><p>Short.</p></article></body></html>`;
+    const page = await fetchArticle(
+      "https://news.example/jsonld",
+      async () => new Response(html, { status: 200, headers: { "content-type": "text/html" } }),
+    );
+    expect(page.text).toContain("voted 7 to 2");
+    expect(page.text).not.toContain("secretcookie");
+    expect(page.publishedAt).toBe("2026-04-02T08:00:00.000Z");
+    expect(page.byline).toBe("Eleni Papa");
+    expect(page.title).toBe("Harbour deal");
   });
 
   it("tries Tavily after a direct fetch is blocked, short, oversized, or timed out", async () => {

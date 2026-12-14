@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { alignSegments, splitPastedTitle, splitSentences } from "./sentences";
+import { alignSegments, splitPastedTitle, splitSentences, truncateAtBoundary } from "./sentences";
 
 describe("splitSentences", () => {
   it("keeps abbreviations and decimals intact", () => {
@@ -46,6 +46,60 @@ describe("splitSentences", () => {
     ]);
     const digits = "The council voted\n7 to 2 on Monday and published the minutes.";
     expect(splitSentences(digits)).toHaveLength(1);
+  });
+
+  it("keeps month abbreviations, Greek units, and splits after US.", () => {
+    const english = "The council met on Sept. 30 and published the minutes. Residents read them the next day.";
+    expect(splitSentences(english).map((span) => span.text)).toEqual([
+      "The council met on Sept. 30 and published the minutes.",
+      "Residents read them the next day.",
+    ]);
+
+    const dotted = "The U.S. economy grew by 2.5 percent. Dr. Smith briefed Mr. Jones afterwards.";
+    expect(splitSentences(dotted).map((span) => span.text)).toEqual([
+      "The U.S. economy grew by 2.5 percent.",
+      "Dr. Smith briefed Mr. Jones afterwards.",
+    ]);
+
+    const summit = "The summit was held in the US. Officials later confirmed the deal on Monday.";
+    expect(splitSentences(summit).map((span) => span.text)).toEqual([
+      "The summit was held in the US.",
+      "Officials later confirmed the deal on Monday.",
+    ]);
+
+    const greek =
+      "Το κόστος έφτασε τα 1,5 δισ. ευρώ πέρυσι. Η δαπάνη είναι 3 εκατ. ευρώ και 200 χιλ. τόνοι σήμερα.";
+    expect(splitSentences(greek).map((span) => span.text)).toEqual([
+      "Το κόστος έφτασε τα 1,5 δισ. ευρώ πέρυσι.",
+      "Η δαπάνη είναι 3 εκατ. ευρώ και 200 χιλ. τόνοι σήμερα.",
+    ]);
+
+    const abbrev = "Ισχύει κ.λπ. και για τα υπόλοιπα σημεία. Δείτε π.χ. τον πίνακα που ακολουθεί σήμερα.";
+    expect(splitSentences(abbrev).map((span) => span.text)).toEqual([
+      "Ισχύει κ.λπ. και για τα υπόλοιπα σημεία.",
+      "Δείτε π.χ. τον πίνακα που ακολουθεί σήμερα.",
+    ]);
+  });
+
+  it("truncates at a sentence or word boundary and keeps the original length", () => {
+    const text = "First sentence is long enough to stand on its own. Second sentence continues past the cut and should drop.";
+    const cut = truncateAtBoundary(text, 70);
+    expect(cut.truncated).toBe(true);
+    expect(cut.originalLength).toBe(text.length);
+    expect(cut.text).toBe("First sentence is long enough to stand on its own.");
+    expect(text.startsWith(cut.text)).toBe(true);
+
+    const words = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+    const wordCut = truncateAtBoundary(words, 24);
+    expect(wordCut.truncated).toBe(true);
+    expect(wordCut.originalLength).toBe(words.length);
+    expect(wordCut.text).toBe("alpha beta gamma delta");
+    expect(wordCut.text.endsWith("del")).toBe(false);
+    expect(truncateAtBoundary(words, words.length)).toEqual({
+      text: words,
+      truncated: false,
+      originalLength: words.length,
+    });
   });
 
   it("returns offsets that match the source", () => {

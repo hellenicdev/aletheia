@@ -18,6 +18,12 @@ describe("presentStreamError", () => {
     );
     expect(unread?.message).toContain("Επικολλήστε");
     expect(unread?.retryable).toBe(false);
+    const paywall = presentStreamError(
+      { message: "ignored", code: "not_article" },
+      "el",
+    );
+    expect(paywall?.message).toContain("συνδρομή");
+    expect(paywall?.retryable).toBe(false);
   });
 
   it("leaves ordinary validation text alone", () => {

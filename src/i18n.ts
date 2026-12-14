@@ -41,6 +41,7 @@ const en = {
   disclaimer: "Aletheia assists a reading. It is not a final verdict on the world.",
   sampleBanner: "Sample report. These labels are fixture data for the interface, not a live audit.",
   truncated: "Lower-priority sentences were left out so the check could focus on the strongest claims.",
+  articleTruncated: "The article was shortened from {count} characters.",
   searchDegraded: "Live search was degraded. Claims without sources were not confirmed.",
   searchFailedBanner: "Search degraded. This run could not check every claim. Do not read the gauge as a finished judgement.",
   searchOutageCredits:
@@ -224,6 +225,7 @@ const el: Record<keyof typeof en, string> = {
   disclaimer: "Η Αλήθεια βοηθά την ανάγνωση. Δεν είναι τελική ετυμηγορία για τον κόσμο.",
   sampleBanner: "Δείγμα αναφοράς. Οι ετικέτες είναι δεδομένα επίδειξης, όχι ζωντανός έλεγχος.",
   truncated: "Προτάσεις χαμηλότερης προτεραιότητας έμειναν έξω, ώστε ο έλεγχος να εστιάσει στους ισχυρότερους ισχυρισμούς.",
+  articleTruncated: "Το άρθρο συντομεύτηκε από {count} χαρακτήρες.",
   searchDegraded: "Η ζωντανή αναζήτηση υποβαθμίστηκε. Ισχυρισμοί χωρίς πηγές δεν επιβεβαιώθηκαν.",
   searchFailedBanner: "Η αναζήτηση υποβαθμίστηκε. Αυτό το τρέξιμο δεν έλεγξε κάθε ισχυρισμό. Μην διαβάσετε τον δείκτη ως τελική κρίση.",
   searchOutageCredits:

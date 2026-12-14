@@ -1,4 +1,5 @@
 import { cleanupArticle } from "../../shared/articleText";
+import { truncateAtBoundary } from "../../shared/sentences";
 import type { EvidenceItem } from "../../shared/citations";
 import { focusPassage, passageAddsFigure, passageMissesFigure } from "../../shared/passages";
 import { queryCacheKey } from "../../shared/query";
@@ -18,7 +19,7 @@ import { PIPELINE_VERSION } from "./version";
 import { HttpError, UpstreamError, redactSecret } from "./errors";
 import { logEvent } from "./log";
 import { LIMITS } from "./limits";
-import { assertPublicHttpUrl, isBlockedHost } from "./ssrf";
+import { assertPublicHttpUrl } from "./ssrf";
 import { clearTavilyCache } from "./tavily";
 import { acquireOutbound, resetOutboundBudget } from "./throttle";
 
@@ -306,6 +307,8 @@ export interface ScrapedPage {
   finalUrl: string;
   rawHtml: string | null;
   ignoredLines: number;
+  truncated: boolean;
+  originalLength: number;
 }
 
 export async function scrapeArticle(options: {
@@ -330,6 +333,8 @@ export async function scrapeArticle(options: {
       byline: persisted.byline ?? null,
       siteName: persisted.siteName ?? null,
       ignoredLines: persisted.ignoredLines ?? 0,
+      truncated: persisted.truncated === true,
+      originalLength: typeof persisted.originalLength === "number" ? persisted.originalLength : persisted.text.length,
     };
     scrapeCache.set(cacheKey, { at: Date.now(), page });
     return page;
@@ -419,20 +424,21 @@ export async function scrapeArticle(options: {
       "publishedDate",
     ]),
   );
-  const finalUrl = publicPageUrl(
-    metaString(metadata, ["sourceURL", "sourceUrl", "url"]) || pageUrl.toString(),
-    pageUrl.toString(),
-  );
+  // The URL we fetched. A provider sourceURL is not a final URL and must not become a cache key.
+  const finalUrl = pageUrl.toString();
+  const capped = truncateAtBoundary(article, LIMITS.maxArticleChars);
 
   const page: ScrapedPage = {
     title,
-    text: article.slice(0, LIMITS.maxArticleChars),
+    text: capped.text,
     publishedAt,
     byline: metaString(metadata, ["author", "article:author", "og:author"]),
     siteName: metaString(metadata, ["og:site_name", "ogSiteName", "siteName", "site_name"]),
     finalUrl,
     rawHtml: html,
     ignoredLines: cleaned.ignoredLines,
+    truncated: capped.truncated,
+    originalLength: capped.originalLength,
   };
   scrapeCache.set(cacheKey, { at: Date.now(), page });
   await writePersisted(cacheKey, page, options.charge);
@@ -678,18 +684,6 @@ function headingFromMarkdown(markdown: string): string | null {
   if (!match) return null;
   const title = match[1].replace(/[*_`]/g, "").trim();
   return title.slice(0, 180) || null;
-}
-
-function publicPageUrl(candidate: string, fallback: string): string {
-  try {
-    const url = new URL(candidate);
-    if ((url.protocol === "http:" || url.protocol === "https:") && !isBlockedHost(url.hostname)) {
-      return url.toString();
-    }
-  } catch {
-    /* Keep the URL we already checked. */
-  }
-  return fallback;
 }
 
 function normalizeDate(value: string | null): string | null {
