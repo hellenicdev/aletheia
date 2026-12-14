@@ -6,7 +6,14 @@ import { LIMITS } from "../src/limits";
 import { bindPipelineCache, cacheStorageKey } from "../src/persistentCache";
 import { clearProbeCache } from "../src/probe";
 import { clearTavilyCache } from "../src/tavily";
-import { DurableRateGate, IpRateLimiter, PipelineCache, TavilyCredits } from "../src/rateLimiter";
+import {
+  CACHE_SWEEP_INTERVAL_MS,
+  DurableRateGate,
+  IpRateLimiter,
+  PipelineCache,
+  TavilyCredits,
+  isExpiredCacheRow,
+} from "../src/rateLimiter";
 import { PIPELINE_VERSION } from "../src/version";
 import {
   GLOBAL_IN_FLIGHT,
@@ -284,6 +291,84 @@ describe("analysis rate gate", () => {
     });
     const miss = await expired.fetch(new Request("https://pipeline-cache.internal/get?key=old"));
     expect(miss.status).toBe(404);
+  });
+
+  it("deletes expired pasted-article rows during a request and serves them as misses", async () => {
+    const now = 1_700_000_000_000;
+    const pasted = JSON.stringify({ article: { text: "PASTED-SECRET-ARTICLE about the harbour fee" } });
+    const fresh = JSON.stringify({ article: { text: "still current" } });
+    const map = new Map<string, unknown>([
+      ["old-a", { body: pasted, exp: now - 5_000 }],
+      ["old-b", { body: pasted, exp: now - 1 }],
+      ["keep", { body: fresh, exp: now + 86_400_000 }],
+      ["note", { body: "leave rows that are not cache entries" }],
+    ]);
+    let lists = 0;
+    const storage = listingCache(map, () => {
+      lists += 1;
+    });
+    let clock = now;
+    const cache = new PipelineCache({ storage, now: () => clock });
+    const miss = await cache.fetch(new Request("https://pipeline-cache.internal/get?key=old-a"));
+    expect(miss.status).toBe(404);
+    expect(await miss.text()).toBe("");
+    expect(map.has("old-a")).toBe(false);
+    expect(map.has("old-b")).toBe(false);
+    expect(map.has("keep")).toBe(true);
+    expect(map.has("note")).toBe(true);
+    expect(JSON.stringify([...map.values()])).not.toContain("PASTED-SECRET-ARTICLE");
+    expect(lists).toBe(1);
+    expect(isExpiredCacheRow({ exp: now - 1 }, now)).toBe(true);
+    expect(isExpiredCacheRow({ body: "x" }, now)).toBe(false);
+
+    map.set("old-c", { body: pasted, exp: now - 10 });
+    clock = now + 1_000;
+    const held = await cache.fetch(new Request("https://pipeline-cache.internal/get?key=keep"));
+    expect(held.status).toBe(200);
+    expect(await held.text()).toContain("still current");
+    expect(lists).toBe(1);
+    expect(JSON.stringify([...map.values()])).toContain("PASTED-SECRET-ARTICLE");
+
+    clock = now + CACHE_SWEEP_INTERVAL_MS;
+    await cache.fetch(new Request("https://pipeline-cache.internal/get?key=keep"));
+    expect(lists).toBe(2);
+    expect(map.has("old-c")).toBe(false);
+    expect(map.has("keep")).toBe(true);
+    expect(JSON.stringify([...map.values()])).not.toContain("PASTED-SECRET-ARTICLE");
+  });
+
+  it("defers the expired-row sweep with waitUntil", async () => {
+    const now = 1_700_000_000_000;
+    const pasted = JSON.stringify({ article: { text: "PASTED-SECRET-ARTICLE waiting" } });
+    const map = new Map<string, unknown>([
+      ["old-a", { body: pasted, exp: now - 1 }],
+      ["keep", { body: "{\"ok\":true}", exp: now + 60_000 }],
+    ]);
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const storage = listingCache(map, async () => {
+      await gate;
+    });
+    const jobs: Promise<unknown>[] = [];
+    const cache = new PipelineCache({
+      storage,
+      now: () => now,
+      waitUntil: (job) => {
+        jobs.push(job);
+      },
+    });
+    const hit = await cache.fetch(new Request("https://pipeline-cache.internal/get?key=keep"));
+    try {
+      expect(hit.status).toBe(200);
+      expect(map.has("old-a")).toBe(true);
+    } finally {
+      release();
+    }
+    await Promise.all(jobs);
+    expect(map.has("old-a")).toBe(false);
+    expect(JSON.stringify([...map.values()])).not.toContain("PASTED-SECRET-ARTICLE");
   });
 });
 
@@ -1242,6 +1327,31 @@ function chat(content: unknown): Response {
     JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }] }),
     { status: 200, headers: { "content-type": "application/json" } },
   );
+}
+
+function listingCache(map: Map<string, unknown>, onList: () => void | Promise<void>) {
+  return {
+    async get<T>(key: string) {
+      return map.get(key) as T | undefined;
+    },
+    async put<T>(key: string, value: T) {
+      map.set(key, value);
+    },
+    async delete(key: string) {
+      return map.delete(key);
+    },
+    async list<T>(options?: { startAfter?: string; limit?: number }) {
+      await onList();
+      const keys = [...map.keys()].filter((key) => !options?.startAfter || key > options.startAfter).sort();
+      const page = keys.slice(0, options?.limit ?? keys.length);
+      const out = new Map<string, T>();
+      for (const key of page) out.set(key, map.get(key) as T);
+      return out;
+    },
+    async transaction<T>(run: (txn: unknown) => Promise<T>) {
+      return run(this);
+    },
+  };
 }
 
 function sqliteStore(initial?: Map<string, unknown>) {
