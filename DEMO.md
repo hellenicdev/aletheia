@@ -1,6 +1,6 @@
 # Demo pre-flight
 
-Use this before a live meetup. `PIPELINE_VERSION` is **18**. This pass changes verdict rules, so an analysis cached at version 17 misses. The first run of each article searches again. A repeat of that same clean URL still hits. A URL that was only cached with tracking parameters needs one fresh run of the clean URL.
+Use this before a live meetup. `PIPELINE_VERSION` is **21** (`backend/src/version.ts`). The cache key includes that version, so an analysis stored under an older version misses. The first run of each article searches again. A repeat of that same clean URL still hits. A URL that was only cached with tracking parameters needs one fresh run of the clean URL.
 
 Nothing below calls search unless the step says **spends credits**.
 
@@ -16,7 +16,7 @@ Expect:
 
 - `ok: true`
 - `limiter: "durable-object"` and all three `bindings` true
-- `pipelineVersion: "18"`
+- `pipelineVersion: "21"`
 - `model` equal to the configured `OPENAI_MODEL` (`Beam-501B-A23B` in `wrangler.toml`). This is the configured id, not a live model call.
 - `searchProvider: "firecrawl-then-tavily"` when both keys are set. Firecrawl is tried first. A rejection, including HTTP 402, falls through to Tavily. `search.note` says the same thing. `search.firecrawl` and `search.tavily` are `configured` or `absent`. No key material is included.
 
