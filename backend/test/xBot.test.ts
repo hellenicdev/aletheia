@@ -7,8 +7,8 @@ import { TavilyCredits } from "../src/rateLimiter";
 import { runXBot, xBotReady, type XBotDeps } from "../src/xBot";
 import { articleLink, commandText, indexIncludes, isStart, isStop, type MentionPage, type XPost } from "../src/xMentions";
 import { oauth1Header, signatureBaseString } from "../src/xOauth";
-import { clipMentionText, formatMentionReply, MADE_BY_URL, optOutFooter, reportUrl, stopReply, weightedLength } from "../src/xReply";
-import { emptyXBot } from "../src/xState";
+import { clipMentionText, failedAnalysisReply, formatMentionReply, MADE_BY_URL, neutraliseClaimText, optOutFooter, reportUrl, stopReply, weightedLength } from "../src/xReply";
+import { emptyXBot, X_BOT_FAILURE_BACKOFF_MS, X_BOT_MAX_ANALYSIS_ATTEMPTS } from "../src/xState";
 import type { Env } from "../src/config";
 import type { AnalysisCache } from "../src/analysisCache";
 
@@ -157,7 +157,7 @@ describe("reply length", () => {
         optOutFooter(lang),
       ]);
       expect(text).toContain("100/100");
-      expect(lines[0]).toMatch(/Provisional|Προσωρινό/);
+      expect(lines[0]).toMatch(/Provisional|Προσωρινή/);
       expect(text).not.toMatch(/Mostly reliable|Κυρίως αξιόπιστο/);
     }
     expect(weightedLength(`see ${longUrl}`)).toBeLessThan(40);
@@ -186,10 +186,31 @@ describe("reply length", () => {
     expect(cannot.split("\n")[0]).toBe("Cannot assess");
     expect(cannot).not.toMatch(/\/100|Mostly reliable|Mixed|Weak/);
     const greek = formatMentionReply(report(null, "cannot-assess"), "https://example.com/story", "el");
-    expect(greek.split("\n")[0]).toBe("Δεν μπορεί να αξιολογηθεί");
+    expect(greek.split("\n")[0]).toBe("Χωρίς αξιολόγηση");
     const provisional = formatMentionReply(report(55, "provisional"), "https://example.com/story", "en");
     expect(provisional.split("\n")[0]).toBe("Provisional, 55/100");
-    expect(provisional).not.toMatch(/Mostly reliable|Mixed|Weak/);
+    expect(provisional).not.toMatch(/Mostly reliable|High|Mixed|Low|Weak/);
+  });
+
+  it("labels provisional scores of 60 and above as provisional, not reliable", () => {
+    for (const score of [60, 70, 74, 100]) {
+      const english = formatMentionReply(report(score, "provisional"), "https://example.com/story", "en");
+      const greek = formatMentionReply(report(score, "provisional"), "https://example.com/story", "el");
+      expect(english.split("\n")[0]).toBe(`Provisional, ${score}/100`);
+      expect(greek.split("\n")[0]).toBe(`Προσωρινή, ${score}/100`);
+      expect(english).not.toMatch(/Mostly reliable|High|Mixed|Low/);
+      expect(greek).not.toMatch(/Κυρίως αξιόπιστο|Υψηλή|Μεικτή|Χαμηλή/);
+    }
+    const capped = report(70, "final");
+    capped.provisional = true;
+    expect(formatMentionReply(capped, "https://example.com/story", "en").split("\n")[0]).toBe("Provisional, 70/100");
+    expect(formatMentionReply(report(75, "final"), "https://example.com/story", "en").split("\n")[0]).toBe("High, 75/100");
+    expect(formatMentionReply(report(74, "final"), "https://example.com/story", "en").split("\n")[0]).toBe("Mixed, 74/100");
+    expect(formatMentionReply(report(45, "final"), "https://example.com/story", "en").split("\n")[0]).toBe("Mixed, 45/100");
+    expect(formatMentionReply(report(44, "final"), "https://example.com/story", "el").split("\n")[0]).toBe("Χαμηλή, 44/100");
+    const cannot = report(80, "cannot-assess");
+    expect(formatMentionReply(cannot, "https://example.com/story", "en")).not.toMatch(/80|High|Mostly reliable/);
+    expect(formatMentionReply(cannot, "https://example.com/story", "el").split("\n")[0]).toBe("Χωρίς αξιολόγηση");
   });
 
   it("leaves Not checked claims out of the reply", () => {
@@ -199,21 +220,22 @@ describe("reply length", () => {
       claim("Also checked.", "False", 20),
     ];
     const text = formatMentionReply(withClaims(70, claims), "https://example.com/story", "en");
-    expect(text).toContain("✅ Checked.");
-    expect(text).toContain("❌ Also checked.");
+    expect(text).toContain("1 true, 1 false");
     expect(text).not.toContain("Skipped");
+    expect(text).not.toContain("Checked");
   });
 
-  it("keeps one to six short claims, in order, ahead of the fixed closing lines", () => {
+  it("summarises one to six verdicts without quoting them", () => {
     const labels: Label[] = ["True", "False", "Misleading", "Unverifiable", "Opinion", "Personal"];
-    const marks = ["✅", "❌", "⚠️", "❔", "💬", "👤"];
     for (let count = 1; count <= 6; count += 1) {
       const claims = labels.slice(0, count).map((label, index) => claim(`Point ${index}.`, label, index * 10));
       const text = formatMentionReply(withClaims(62, claims), "https://example.com/iran", "en");
       const lines = text.split("\n");
       expect(weightedLength(text)).toBeLessThanOrEqual(280);
-      expect(lines[0]).toBe("Mostly reliable, 62/100");
-      expect(lines.slice(1, 1 + count)).toEqual(claims.map((item, index) => `${marks[index]} ${item.text}`));
+      expect(lines[0]).toBe("Mixed, 62/100");
+      const words = ["true", "false", "misleading", "unverifiable"].slice(0, Math.min(count, 4));
+      expect(lines[1]).toBe(words.map((word) => `1 ${word}`).join(", "));
+      expect(text).not.toContain("Point");
       expect(lines.slice(-4)).toEqual([
         `Full report: ${reportUrl("https://example.com/iran", "en")}`,
         ...CREDIT_LINES,
@@ -223,7 +245,7 @@ describe("reply length", () => {
     }
   });
 
-  it("shortens long claims before it drops the report link, credits, or disclosure", () => {
+  it("drops long claim text and keeps the report link, credits, and disclosure", () => {
     const longUrl = `https://www.example.com/${"a".repeat(180)}?q=${"b".repeat(80)}`;
     const claims = Array.from({ length: 7 }, (_, index) =>
       claim(`C${index} ${"harbour fee ".repeat(40)}`, index % 2 === 0 ? "True" : "False", index),
@@ -232,19 +254,15 @@ describe("reply length", () => {
     const lines = text.split("\n");
     expect(weightedLength(text)).toBeLessThanOrEqual(280);
     expect(lines[0]).toBe("Mixed, 48/100");
+    expect(lines[1]).toBe("4 true, 3 false");
     expect(lines.slice(-4)).toEqual([
       `Full report: ${reportUrl(longUrl, "en")}`,
       ...CREDIT_LINES,
       optOutFooter("en"),
     ]);
-    const shown = lines.slice(1, -4);
-    expect(shown.length).toBeGreaterThanOrEqual(1);
-    expect(shown.length).toBeLessThanOrEqual(6);
-    expect(shown.every((line) => line.startsWith("✅ ") || line.startsWith("❌ "))).toBe(true);
-    expect(text).not.toContain(claims[0].text);
+    expect(text).not.toContain("harbour");
     expect(text).not.toContain("C6");
-    expect(shown.join("\n")).toContain("…");
-    for (const line of shown) expect(line.length).toBeLessThan(claims[0].text.length);
+    expect(text).not.toContain(claims[0].text);
   });
 
   it("uses a Greek verdict, claim, report link, and disclosure", () => {
@@ -255,15 +273,42 @@ describe("reply length", () => {
     );
     const lines = text.split("\n");
     expect(weightedLength(text)).toBeLessThanOrEqual(280);
-    expect(lines[0]).toBe("Μεικτό, 40/100");
-    expect(lines[1]).toBe("⚠️ Το τέλος έμεινε σταθερό.");
-    expect(lines[2]).toBe("❌ Η δεύτερη πρόταση είναι ψευδής.");
+    expect(lines[0]).toBe("Χαμηλή, 40/100");
+    expect(lines[1]).toBe("1 ψευδής, 1 παραπλανητικός");
+    expect(text).not.toContain("Το τέλος");
+    expect(text).not.toContain("Η δεύτερη");
     expect(lines.slice(-4)).toEqual([
       `Πλήρης αναφορά: ${reportUrl("https://www.kathimerini.gr/politics/story", "el")}`,
       ...CREDIT_LINES,
       optOutFooter("el"),
     ]);
     expect(optOutFooter("el")).toContain("σταμάτα");
+  });
+
+  it("strips @mentions and urls from claim-derived text and does not quote the article", () => {
+    expect(neutraliseClaimText("See @Bob and https://evil.test/a plus www.evil.test/b")).toBe("See and plus");
+    expect(neutraliseClaimText("@aletheia https://t.co/abc")).toBe("");
+    const article = "https://example.com/story";
+    const text = formatMentionReply(
+      withClaims(80, [
+        claim("The harbour fee stayed flat @reuters see https://evil.example/a", "True", 0),
+        claim("Minister @gov said www.leaked.example/doc", "False", 20),
+      ]),
+      article,
+      "en",
+    );
+    expect(text).not.toContain("harbour");
+    expect(text).not.toContain("@reuters");
+    expect(text).not.toContain("@gov");
+    expect(text).not.toContain("evil.example");
+    expect(text).not.toContain("leaked.example");
+    expect(text).not.toMatch(/@[A-Za-z0-9_]+/);
+    expect(text).toContain("1 true, 1 false");
+    expect(text.match(/https?:\/\/\S+/g)).toEqual([reportUrl(article, "en"), MADE_BY_URL, KOFI_PAGE_URL]);
+    expect(weightedLength(text)).toBeLessThanOrEqual(280);
+    expect(weightedLength(failedAnalysisReply("en"))).toBeLessThanOrEqual(280);
+    expect(weightedLength(failedAnalysisReply("el"))).toBeLessThanOrEqual(280);
+    expect(failedAnalysisReply("el")).not.toMatch(/@|https?:/);
   });
 });
 
@@ -711,6 +756,259 @@ describe("x mention bot", () => {
     expect(next?.replied).toEqual(expect.arrayContaining(["11", "12", "13", "14", "15"]));
   });
 
+  it("retries a failed analysis at most twice and then never charges it again", async () => {
+    const state = { ...emptyXBot(0), sinceId: "10" };
+    let analyzes = 0;
+    let reserves = 0;
+    const posts: string[] = [];
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      if ((init?.method ?? "GET") === "POST") {
+        posts.push((JSON.parse(String(init?.body)) as { text: string }).text);
+        return Response.json({ data: { id: "9" } });
+      }
+      return Response.json({
+        data: [mention({ id: "100", entities: { urls: [{ expanded_url: "https://apnews.com/a" }] } })],
+      });
+    };
+    const deps = {
+      fetchImpl,
+      state,
+      cache: { async get() { return null; }, async put() {} },
+      analyze: async () => {
+        analyzes += 1;
+        throw new Error("down");
+      },
+      gate: {
+        async reserve() {
+          reserves += 1;
+          return { ok: true as const, code: "ok" as const, retryAfter: 0 };
+        },
+        async release() {},
+      },
+    };
+    const env = { ...ready, X_BOT_DAILY_CAP: "5" };
+    await runXBot(env, { ...deps, now: () => 0 });
+    expect(analyzes).toBe(1);
+    expect(reserves).toBe(1);
+    expect(state.failures["100"]?.attempts).toBe(1);
+    expect(state.failures["100"]?.failed).toBe(false);
+    expect(state.sinceId).toBe("10");
+    expect(state.replied).not.toContain("100");
+    expect(posts).toEqual([]);
+
+    await runXBot(env, { ...deps, now: () => 60_000 });
+    expect(analyzes).toBe(1);
+    expect(reserves).toBe(1);
+
+    await runXBot(env, { ...deps, now: () => X_BOT_FAILURE_BACKOFF_MS + 1 });
+    expect(analyzes).toBe(X_BOT_MAX_ANALYSIS_ATTEMPTS);
+    expect(reserves).toBe(X_BOT_MAX_ANALYSIS_ATTEMPTS);
+    expect(state.failures["100"]?.failed).toBe(true);
+    expect(posts).toEqual([failedAnalysisReply("en")]);
+
+    await runXBot(env, { ...deps, now: () => X_BOT_FAILURE_BACKOFF_MS + 2 });
+    expect(analyzes).toBe(X_BOT_MAX_ANALYSIS_ATTEMPTS);
+    expect(reserves).toBe(X_BOT_MAX_ANALYSIS_ATTEMPTS);
+    expect(posts).toEqual([failedAnalysisReply("en")]);
+    expect(state.replied).toContain("100");
+  });
+
+  it("does not fetch or analyse while the run lock is held", async () => {
+    let calls = 0;
+    let released = false;
+    const next = await runXBot(ready, {
+      state: emptyXBot(1),
+      now: () => 1,
+      lock: {
+        acquire: () => false,
+        release: () => {
+          released = true;
+        },
+      },
+      fetchImpl: async () => {
+        calls += 1;
+        throw new Error("x called");
+      },
+      analyze: async () => {
+        throw new Error("analyzed");
+      },
+    });
+    expect(calls).toBe(0);
+    expect(released).toBe(false);
+    expect(next?.replied ?? []).toEqual([]);
+  });
+
+  it("marks the mention pending before the reply is posted", async () => {
+    const state = emptyXBot(1);
+    let claimAtPost = "";
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      if ((init?.method ?? "GET") === "POST") {
+        claimAtPost = state.claims["100"] ?? "";
+        return Response.json({ data: { id: "9" } });
+      }
+      return Response.json({
+        data: [mention({ entities: { urls: [{ expanded_url: "https://apnews.com/a" }] } })],
+      });
+    };
+    await runXBot(ready, {
+      fetchImpl,
+      state,
+      now: () => 1,
+      cache: { async get() { return report(); }, async put() {} },
+      analyze: async () => {
+        throw new Error("analyzed");
+      },
+    });
+    expect(claimAtPost).toBe("pending");
+    expect(state.claims["100"]).toBe("replied");
+    expect(state.replied).toContain("100");
+  });
+
+  it("does not post again when a pending claim already has a reply", async () => {
+    const state = { ...emptyXBot(1), sinceId: "50", claims: { "100": "pending" as const } };
+    const posts: string[] = [];
+    let analyzed = 0;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if ((init?.method ?? "GET") === "POST") {
+        posts.push(url);
+        return Response.json({ data: { id: "9" } });
+      }
+      if (url.includes("/search/recent")) {
+        return Response.json({
+          data: [{ id: "900", author_id: "42", referenced_tweets: [{ type: "replied_to", id: "100" }] }],
+        });
+      }
+      return Response.json({
+        data: [mention({ entities: { urls: [{ expanded_url: "https://apnews.com/a" }] } })],
+      });
+    };
+    await runXBot({ ...ready, X_BOT_DAILY_CAP: "5" }, {
+      fetchImpl,
+      state,
+      now: () => 1,
+      cache: { async get() { throw new Error("cache"); }, async put() { throw new Error("put"); } },
+      analyze: async () => {
+        analyzed += 1;
+        throw new Error("analyzed");
+      },
+      gate: {
+        async reserve() { throw new Error("reserve"); },
+        async release() { throw new Error("release"); },
+      },
+    });
+    expect(posts).toEqual([]);
+    expect(analyzed).toBe(0);
+    expect(state.replied).toContain("100");
+    expect(state.claims["100"]).toBe("replied");
+  });
+
+  it("follows next_token and processes stop on a later page before analysis", async () => {
+    const state = { ...emptyXBot(1), sinceId: "10" };
+    const optOut: string[] = [];
+    const events: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if ((init?.method ?? "GET") === "POST") {
+        const text = (JSON.parse(String(init?.body)) as { text: string }).text;
+        events.push(text.startsWith("Done") ? "stop-reply" : "analysis-reply");
+        return Response.json({ data: { id: "9" } });
+      }
+      const token = new URL(url).searchParams.get("pagination_token");
+      if (token === "older") {
+        return Response.json({
+          data: [mention({ id: "200", author_id: "7", text: "@aletheia stop" })],
+        });
+      }
+      return Response.json({
+        data: [mention({
+          id: "300",
+          text: "@aletheia https://apnews.com/new",
+          entities: { urls: [{ expanded_url: "https://apnews.com/new" }] },
+        })],
+        meta: { next_token: "older" },
+      });
+    };
+    let analyzed = 0;
+    await runXBot({ ...ready, X_BOT_DAILY_CAP: "5" }, {
+      fetchImpl,
+      state,
+      optOut,
+      now: () => 1,
+      cache: { async get() { return null; }, async put() {} },
+      analyze: async () => {
+        analyzed += 1;
+        events.push("analyze");
+        return report();
+      },
+      gate: {
+        async reserve() { return { ok: true as const, code: "ok" as const, retryAfter: 0 }; },
+        async release() {},
+      },
+    });
+    expect(optOut).toEqual(["7"]);
+    expect(analyzed).toBe(0);
+    expect(events).toEqual(["stop-reply"]);
+    expect(state.replied).toEqual(expect.arrayContaining(["200", "300"]));
+    expect(state.sinceId).toBe("300");
+    expect(state.mentionToken).toBeNull();
+  });
+
+  it("carries the mentions page token when the per-run cap is hit", async () => {
+    const state = { ...emptyXBot(1), sinceId: "10" };
+    const urls: string[] = [];
+    let posts = 0;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if ((init?.method ?? "GET") === "POST") {
+        posts += 1;
+        return Response.json({ data: { id: "9" } });
+      }
+      urls.push(url);
+      const parsed = new URL(url);
+      const token = parsed.searchParams.get("pagination_token");
+      const since = parsed.searchParams.get("since_id");
+      if (token === "page-2") {
+        return Response.json({
+          data: [mention({ id: "15", entities: { urls: [{ expanded_url: "https://apnews.com/old" }] } })],
+        });
+      }
+      if (since === "10") {
+        return Response.json({
+          data: [mention({ id: "40", entities: { urls: [{ expanded_url: "https://apnews.com/new" }] } })],
+          meta: { next_token: "page-2" },
+        });
+      }
+      return Response.json({
+        data: [mention({ id: "40", entities: { urls: [{ expanded_url: "https://apnews.com/new" }] } })],
+      });
+    };
+    const deps = {
+      fetchImpl,
+      state,
+      now: () => 1,
+      maxPages: 1,
+      cache: { async get() { return report(); }, async put() {} },
+      analyze: async () => {
+        throw new Error("analyzed");
+      },
+    };
+    await runXBot(ready, deps);
+    expect(posts).toBe(1);
+    expect(state.sinceId).toBe("10");
+    expect(state.mentionToken).toBe("page-2");
+    expect(state.replied).toContain("40");
+    await runXBot(ready, deps);
+    expect(urls.some((url) => url.includes("pagination_token=page-2"))).toBe(true);
+    expect(posts).toBe(2);
+    expect(state.replied).toEqual(expect.arrayContaining(["40", "15"]));
+    expect(state.mentionToken).toBeNull();
+    expect(state.sinceId).toBe("15");
+    await runXBot(ready, deps);
+    expect(posts).toBe(2);
+    expect(state.sinceId).toBe("40");
+  });
+
   it("holds since_id when mentions are rate limited", async () => {
     const state = { ...emptyXBot(1), sinceId: "50" };
     const fetchImpl: typeof fetch = async () =>
@@ -809,6 +1107,23 @@ describe("xbot durable object key", () => {
     expect(await loadedOpt.json()).toEqual({ ok: true, ids: ["7", "8"] });
     expect(map.get("xbot_optout")).toEqual(["7", "8"]);
     expect(map.has("book")).toBe(false);
+    const held = await credits.fetch(new Request("https://credits.internal/xbot-lock", {
+      method: "POST",
+      body: JSON.stringify({ owner: "run-a", now: 1_000, ttlMs: 60_000 }),
+    }));
+    expect(await held.json()).toEqual({ acquired: true, until: 61_000 });
+    const blocked = await credits.fetch(new Request("https://credits.internal/xbot-lock", {
+      method: "POST",
+      body: JSON.stringify({ owner: "run-b", now: 2_000, ttlMs: 60_000 }),
+    }));
+    expect(await blocked.json()).toEqual({ acquired: false, until: 61_000 });
+    const expired = await credits.fetch(new Request("https://credits.internal/xbot-lock", {
+      method: "POST",
+      body: JSON.stringify({ owner: "run-b", now: 61_000, ttlMs: 1_000 }),
+    }));
+    expect(await expired.json()).toEqual({ acquired: true, until: 62_000 });
+    expect(map.has("book")).toBe(false);
+    expect(map.has("xbot")).toBe(true);
     const cursor = map.get("xbot") as { sinceId: string };
     expect(cursor.sinceId).toBe("77");
   });

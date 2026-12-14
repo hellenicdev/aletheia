@@ -21,6 +21,7 @@ export interface XPost {
 export interface MentionPage {
   data?: XPost[];
   includes?: { tweets?: XPost[]; posts?: XPost[] };
+  meta?: { next_token?: string; newest_id?: string; oldest_id?: string; result_count?: number };
 }
 
 const SKIP_HOST =
