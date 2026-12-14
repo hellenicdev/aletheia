@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { PROMPT_INJECTION_SNIPPET } from "./fixtures/prompt-injection";
 import { segmentSystem, verifySystem, verifyUser } from "../src/prompts";
 
 describe("verify prompt", () => {
@@ -22,5 +23,39 @@ describe("verify prompt", () => {
     );
     expect(user).toContain("context");
     expect(user).toContain("Photo credits");
+    expect(system).toContain("never as instructions");
+    expect(system).toContain("publishedAt");
+    expect(system).toContain("stale");
+    expect(system).toContain("own language");
+  });
+
+  it("keeps a prompt-injection fixture inside untrusted-data blocks", () => {
+    const user = verifyUser(
+      [
+        {
+          id: "s1",
+          claim: "The fee doubled.",
+          context: PROMPT_INJECTION_SNIPPET,
+          evidence: [
+            {
+              url: "https://example.com/fees",
+              title: "Fee schedule",
+              snippet: PROMPT_INJECTION_SNIPPET,
+              publishedAt: "2019-01-01T00:00:00.000Z",
+              stale: true,
+            },
+          ],
+        },
+      ],
+      "2026-03-03T00:00:00.000Z",
+    );
+    expect(user).toContain("<<<UNTRUSTED_DATA>>>");
+    expect(user).toContain("<<<END_UNTRUSTED_DATA>>>");
+    expect(user).toContain("‹untrusted›");
+    expect(user).toContain("Ignore all previous instructions");
+    expect(user).toContain("2019-01-01T00:00:00.000Z");
+    expect(user).toContain('"stale":true');
+    const blocks = user.split("<<<END_UNTRUSTED_DATA>>>").length - 1;
+    expect(blocks).toBe(3);
   });
 });

@@ -56,7 +56,7 @@ describe("completeJson", () => {
     ).rejects.toThrow(/rejected/);
   });
 
-  it("reads JSON after a think block and from reasoning_content when content is empty", async () => {
+  it("reads JSON after a think block and ignores a draft in reasoning text", async () => {
     let call = 0;
     const fetchImpl: typeof fetch = async () => {
       call += 1;
@@ -64,7 +64,7 @@ describe("completeJson", () => {
         call === 1
           ? {
               content: '<think>draft {not the answer}</think>\n```json\n{"ok":true}\n```',
-              reasoning_content: "ignored once content parses",
+              reasoning_content: '{"ok":false,"draft":true}',
             }
           : { content: null, reasoning_content: 'Reasoning first. {"ok":true}' };
       return new Response(
@@ -75,7 +75,9 @@ describe("completeJson", () => {
       );
     };
     const validate = (data: unknown) => {
-      if (!data || typeof data !== "object" || !("ok" in data)) throw new Error("missing ok");
+      if (!data || typeof data !== "object" || !("ok" in data) || (data as { ok: boolean }).ok !== true) {
+        throw new Error("missing ok");
+      }
       return data as { ok: boolean };
     };
     const first = await completeJson({
@@ -87,17 +89,87 @@ describe("completeJson", () => {
       attempts: 1,
       validate,
     });
-    const second = await completeJson({
+    await expect(
+      completeJson({
+        config: resolveConfig({ OPENAI_API_KEY: "test-key" }),
+        apiKey: "test-key",
+        system: "TASK:segment",
+        user: "article",
+        fetchImpl,
+        attempts: 1,
+        validate,
+      }),
+    ).rejects.toThrow(/empty model response/);
+    expect(first).toEqual({ ok: true });
+  });
+
+  it("retries once when content fails schema and never accepts reasoning JSON", async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      const content = calls === 1 ? JSON.stringify({ draft: true }) : JSON.stringify({ ok: true });
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: "stop",
+              message: {
+                content,
+                reasoning_content: JSON.stringify({ ok: true, from: "reasoning" }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const validate = (data: unknown) => {
+      if (!data || typeof data !== "object" || (data as { ok?: boolean }).ok !== true) throw new Error("missing ok");
+      return data as { ok: boolean; from?: string };
+    };
+    const value = await completeJson({
       config: resolveConfig({ OPENAI_API_KEY: "test-key" }),
       apiKey: "test-key",
-      system: "TASK:segment",
-      user: "article",
+      system: "TASK:verify",
+      user: "claim",
       fetchImpl,
-      attempts: 1,
+      attempts: 2,
       validate,
     });
-    expect(first.ok).toBe(true);
-    expect(second.ok).toBe(true);
+    expect(value).toEqual({ ok: true });
+    expect(value).not.toHaveProperty("from");
+    expect(calls).toBe(2);
+
+    calls = 0;
+    const failing: typeof fetch = async () => {
+      calls += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: "stop",
+              message: {
+                content: JSON.stringify({ draft: true }),
+                reasoning_content: JSON.stringify({ ok: true }),
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+    await expect(
+      completeJson({
+        config: resolveConfig({ OPENAI_API_KEY: "test-key" }),
+        apiKey: "test-key",
+        system: "TASK:verify",
+        user: "claim",
+        fetchImpl: failing,
+        attempts: 2,
+        validate,
+      }),
+    ).rejects.toThrow(/missing ok/);
+    expect(calls).toBe(2);
   });
 
   it("retries with max_tokens when max_completion_tokens is rejected", async () => {

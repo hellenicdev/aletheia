@@ -39,4 +39,11 @@ Thanks.`;
   it("skips a brace that is not JSON and reads the object after it", () => {
     expect(parseModelJson('Note {not json} then {"label":"False"}')).toEqual({ label: "False" });
   });
+
+  it("does not accept a draft object that exists only in thinking text", () => {
+    expect(parseModelJson('<think>{"ok":false,"draft":true}</think>\n{"ok":true}')).toEqual({ ok: true });
+    expect(() => parseModelJson('<think>{"ok":true}</think>\nI could not decide.')).toThrow(
+      /did not contain JSON/,
+    );
+  });
 });

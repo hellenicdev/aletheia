@@ -14,7 +14,8 @@ import {
   isRelevantEvidence,
   type EvidenceItem,
 } from "../../shared/citations";
-import { detectLanguage, languageMatches } from "../../shared/language";
+import { isStaleEvidence, orderEvidence } from "../../shared/evidenceDate";
+import { detectLanguage, wordingMatches } from "../../shared/language";
 import type { ClaimType, DetectedLanguage, Label, UiLanguage } from "../../shared/labels";
 import { CLAIM_TYPES, LABELS, VERDICT_LABELS, isUiLanguage } from "../../shared/labels";
 import {
@@ -382,9 +383,12 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
           articleTitle: ingested.title,
           claimText: segment.text,
         });
-        const relevant = independent
-          .filter((item) => isRelevantEvidence(segment.text, item))
-          .sort((left, right) => evidenceSourceRank(left.url) - evidenceSourceRank(right.url));
+        const relevant = orderEvidence(
+          independent.filter((item) => isRelevantEvidence(segment.text, item)),
+          segment.text,
+          ingested.publishedAt,
+          evidenceSourceRank,
+        );
         if (hits.length > 0 && independent.length === 0) echoOnly.add(segment.id);
         evidence.set(segment.id, relevant);
         evidenceGap.set(
@@ -511,6 +515,7 @@ export async function analyze(input: AnalyzeInput, deps: AnalyzeDeps): Promise<A
               fetchImpl,
               deadline,
               publishedAt: ingested.publishedAt,
+              articleUrl: ingested.sourceUrl,
               articleDomain: ingested.sourceDomain,
               articleText: ingested.text,
               articleTitle: ingested.title,
@@ -915,9 +920,12 @@ export async function checkRemainingClaims(
           articleTitle: title,
           claimText: segment.text,
         });
-        const relevant = independent
-          .filter((item) => isRelevantEvidence(segment.text, item))
-          .sort((left, right) => evidenceSourceRank(left.url) - evidenceSourceRank(right.url));
+        const relevant = orderEvidence(
+          independent.filter((item) => isRelevantEvidence(segment.text, item)),
+          segment.text,
+          prior.article.publishedAt,
+          evidenceSourceRank,
+        );
         evidence.set(segment.id, relevant);
         stage("evidence", "progress", index + 1, selected.length);
       } catch (error) {
@@ -961,6 +969,7 @@ export async function checkRemainingClaims(
             fetchImpl,
             deadline,
             publishedAt: prior.article.publishedAt,
+            articleUrl: prior.article.sourceUrl,
             articleDomain: prior.article.sourceDomain,
             articleText,
             articleTitle: title,
@@ -1367,17 +1376,16 @@ async function buildQueries(
   };
   const pending: DraftSegment[] = [];
   for (const segment of segments) {
-    const stable = deterministicQuery(segment.text, language);
     const cached = peekQuery(segment.text) ?? (await readCachedQuery(segment.text, queryCharge));
     if (cached) {
       queries.set(segment.id, stabilizeQuery(cached, segment.text, queryLanguage(segment.text, language)));
       continue;
     }
-    queries.set(segment.id, stable);
     pending.push(segment);
   }
   if (pending.length === 0) return queries;
   for (const batch of chunk(pending, LIMITS.maxSearches)) {
+    // Skip the model when its query cannot be searched. The claim is the fallback.
     if (Date.now() > deadline - 8_000 || !budget.canSpend(1)) {
       remember(warnings, new Error("query generation stopped before the deadline or subrequest limit"), "llm");
       break;
@@ -1399,22 +1407,34 @@ async function buildQueries(
       for (const item of parsed) {
         const claim = batch.find((segment) => segment.id === item.id);
         if (!claim) continue;
-        // Temperature is 0, and the stored query is still the deterministic form.
-        // A sampled wording must not change the next run's search.
-        const stable = deterministicQuery(claim.text, language);
-        queries.set(claim.id, stable);
-        await writeCachedQuery(claim.text, stable, queryCharge);
+        const generated = stabilizeQuery(item.query, claim.text, queryLanguage(claim.text, language));
+        if (!generated) continue;
+        queries.set(claim.id, generated);
+        await writeCachedQuery(claim.text, generated, queryCharge);
       }
+      rememberClaimQueries(batch, queries, language, queryCharge);
     } catch (error) {
       remember(warnings, error, "llm");
+      await rememberClaimQueries(batch, queries, language, queryCharge);
       if (isBudgetExhausted(error)) break;
     }
   }
-  for (const segment of pending) {
-    const stable = queries.get(segment.id);
-    if (stable && !peekQuery(segment.text)) await writeCachedQuery(segment.text, stable, queryCharge);
-  }
   return queries;
+}
+
+/** Claims the model did not give a query for fall back to the claim text. */
+async function rememberClaimQueries(
+  batch: DraftSegment[],
+  queries: Map<string, string>,
+  language: DetectedLanguage,
+  charge: CacheCharge,
+): Promise<void> {
+  for (const segment of batch) {
+    if (queries.has(segment.id) || peekQuery(segment.text)) continue;
+    const stable = deterministicQuery(segment.text, language);
+    queries.set(segment.id, stable);
+    await writeCachedQuery(segment.text, stable, charge);
+  }
 }
 
 function validateQueries(data: unknown, ids: Set<string>): { id: string; query: string }[] {
@@ -1442,6 +1462,7 @@ async function judgeGroup(options: {
   fetchImpl: typeof fetch;
   deadline: number;
   publishedAt: string | null;
+  articleUrl: string | null;
   articleDomain: string | null;
   articleText: string;
   articleTitle: string | null;
@@ -1456,7 +1477,12 @@ async function judgeGroup(options: {
   const pending: DraftSegment[] = [];
   for (const segment of options.group) {
     const urls = (options.evidence.get(segment.id) ?? []).map((item) => item.url);
-    const key = verificationCacheKey(segment.text, urls, options.uiLanguage);
+    const context = surroundingParagraph(options.articleText, segment.start, segment.end);
+    const key = verificationCacheKey(segment.text, urls, options.uiLanguage, {
+      articleUrl: options.articleUrl,
+      articleText: options.articleText,
+      context,
+    });
     const cached = await readVerification(key, options.charge);
     if (!cached || !(LABELS as readonly string[]).includes(cached.label)) {
       pending.push(segment);
@@ -1503,6 +1529,7 @@ async function judgeGroup(options: {
           title: item.title,
           snippet: item.snippet,
           ...(item.publishedAt ? { publishedAt: item.publishedAt } : {}),
+          ...(isStaleEvidence(item.publishedAt, segment.text, options.publishedAt) ? { stale: true } : {}),
         })),
       })),
       options.publishedAt,
@@ -1552,7 +1579,11 @@ async function judgeGroup(options: {
     results.set(segment.id, finishSegment(segment, applied));
     const urls = (options.evidence.get(segment.id) ?? []).map((item) => item.url);
     await writeVerification(
-      verificationCacheKey(segment.text, urls, options.uiLanguage),
+      verificationCacheKey(segment.text, urls, options.uiLanguage, {
+        articleUrl: options.articleUrl,
+        articleText: options.articleText,
+        context: surroundingParagraph(options.articleText, segment.start, segment.end),
+      }),
       {
         label: verdict.label,
         confidence: verdict.confidence,
@@ -1584,7 +1615,7 @@ function validateVerdicts(
   const results = data.results.map((item, index) => {
     if (!isRecord(item)) throw new Error(`result ${index} must be an object`);
     const explanation = expectString(item.explanation, `result ${index} explanation`);
-    if (!languageMatches(explanation, uiLanguage)) {
+    if (!wordingMatches(explanation, uiLanguage)) {
       throw new Error(`result ${index} explanation is not in the requested language`);
     }
     const sourceUrls = Array.isArray(item.sourceUrls)
@@ -1690,7 +1721,7 @@ function validateContradictions(data: unknown, uiLanguage: UiLanguage): Contradi
   return data.contradictions.map((item, index) => {
     if (!isRecord(item)) throw new Error(`contradiction ${index} must be an object`);
     const explanation = expectString(item.explanation, `contradiction ${index} explanation`);
-    if (!languageMatches(explanation, uiLanguage)) {
+    if (!wordingMatches(explanation, uiLanguage)) {
       throw new Error(`contradiction ${index} explanation language mismatch`);
     }
     return {
@@ -1758,7 +1789,7 @@ function acceptNote(note: string, lang: UiLanguage, fallback: string): string {
   const trimmed = note.replace(/\s+/g, " ").trim();
   if (trimmed.length < 8 || trimmed.length > 500) return fallback;
   if (/https?:\/\//i.test(trimmed)) return fallback;
-  if (!languageMatches(trimmed, lang)) return fallback;
+  if (!wordingMatches(trimmed, lang)) return fallback;
   return trimmed;
 }
 

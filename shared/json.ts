@@ -1,23 +1,15 @@
+/**
+ * Parse the model's final answer. Thinking and reasoning blocks are removed
+ * first. A JSON object that exists only inside those blocks is not the answer.
+ */
 export function parseModelJson(raw: string): unknown {
   const trimmed = raw.trim().replace(/^\uFEFF/, "");
   if (!trimmed) throw new Error("empty model response");
 
-  const candidates = [unwrapModelText(trimmed)];
-  if (candidates[0] !== trimmed) candidates.push(trimmed);
-
-  let sawJson = false;
-  for (const candidate of candidates) {
-    const extracted = firstBalancedJson(candidate);
-    if (extracted === "none") continue;
-    sawJson = true;
-    if (extracted === "open") continue;
-    try {
-      return JSON.parse(extracted);
-    } catch {
-      /* A later candidate may still hold a complete value. */
-    }
-  }
-  throw new Error(sawJson ? "model response was not valid JSON" : "model response did not contain JSON");
+  const extracted = firstBalancedJson(unwrapModelText(trimmed));
+  if (extracted === "none") throw new Error("model response did not contain JSON");
+  if (extracted === "open") throw new Error("model response was not valid JSON");
+  return JSON.parse(extracted);
 }
 
 function unwrapModelText(text: string): string {

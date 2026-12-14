@@ -81,26 +81,25 @@ export async function completeJson<T>(options: {
       dropTemperature: false,
       dropSeed: false,
     });
-    const candidates = completion.texts.length
-      ? completion.texts
-      : [{ field: "content", text: "" }];
-    for (const candidate of candidates) {
-      lastField = candidate.field;
-      lastReason = completion.finishReason;
-      lastPreview = sanitisePreview(candidate.text, options.apiKey);
-      if (!candidate.text.trim()) {
-        lastDetail =
-          completion.finishReason === "length"
-            ? "output limit reached before the answer"
-            : "empty model response";
-        continue;
-      }
-      try {
-        return options.validate(parseModelJson(candidate.text));
-      } catch (error) {
-        lastDetail = error instanceof Error ? error.message : "invalid JSON";
-        hint = lastDetail.slice(0, 400);
-      }
+    // Only the final content is the answer. A draft object in reasoning or
+    // thinking text is not accepted, even when the content fails validation.
+    const content = completion.texts.find((part) => part.field === "content");
+    const text = content?.text ?? "";
+    lastField = "content";
+    lastReason = completion.finishReason;
+    lastPreview = sanitisePreview(text, options.apiKey);
+    if (!text.trim()) {
+      lastDetail =
+        completion.finishReason === "length"
+          ? "output limit reached before the answer"
+          : "empty model response";
+      continue;
+    }
+    try {
+      return options.validate(parseModelJson(text));
+    } catch (error) {
+      lastDetail = error instanceof Error ? error.message : "invalid JSON";
+      hint = lastDetail.slice(0, 400);
     }
   }
   const where = [
