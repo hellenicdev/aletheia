@@ -60,6 +60,29 @@ describe("searchWeb", () => {
     ]);
   });
 
+  it("keeps a published date from a search hit", async () => {
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            web: [
+              {
+                url: "https://example.com/minutes",
+                title: "Minutes",
+                description: "The council voted 7 to 2.",
+                metadata: { publishedTime: "2026-03-04T00:00:00Z" },
+              },
+            ],
+          },
+        }),
+        { status: 200 },
+      );
+    clearSearchCache();
+    const hits = await searchWeb({ apiKey: "k", query: "dated council vote", language: "en", fetchImpl });
+    expect(hits[0]?.publishedAt).toBe("2026-03-04T00:00:00.000Z");
+  });
+
   it("also accepts the older array-shaped data payload and biases Greek queries to Greece", async () => {
     let payload: Record<string, unknown> = {};
     const fetchImpl: typeof fetch = async (_input, init) => {
@@ -461,6 +484,44 @@ describe("verification cache key", () => {
     expect(key).toContain(`v${PIPELINE_VERSION}`);
     expect(key.startsWith("verify:v")).toBe(true);
     expect(key).not.toBe("verify:en:The council voted 7 to 2.\nhttps://example.com/a");
+  });
+
+  it("does not reuse a verdict for the same sentence in a different article", () => {
+    const claim = "The council voted 7 to 2.";
+    const urls = ["https://example.com/a"];
+    const context = "The harbour board met on Monday. The council voted 7 to 2.";
+    const left = verificationCacheKey(claim, urls, "en", {
+      articleUrl: "https://news.example/harbour?utm_source=x",
+      context,
+    });
+    const sameArticle = verificationCacheKey(claim, urls, "en", {
+      articleUrl: "http://news.example/harbour/",
+      context,
+    });
+    const otherArticle = verificationCacheKey(claim, urls, "en", {
+      articleUrl: "https://other.example/story",
+      context: "A different meeting. The council voted 7 to 2.",
+    });
+    const otherContext = verificationCacheKey(claim, urls, "en", {
+      articleUrl: "https://news.example/harbour",
+      context: "The evening session changed the motion. The council voted 7 to 2.",
+    });
+    expect(left).toBe(sameArticle);
+    expect(left).not.toBe(otherArticle);
+    expect(left).not.toBe(otherContext);
+    expect(left).toContain(`v${PIPELINE_VERSION}`);
+
+    const pasted = verificationCacheKey(claim, urls, "en", {
+      articleText: `Harbour notes. ${claim}`,
+      context,
+    });
+    const otherPaste = verificationCacheKey(claim, urls, "en", {
+      articleText: `City notes. ${claim}`,
+      context: "City notes. The council voted 7 to 2.",
+    });
+    expect(pasted).not.toBe(otherPaste);
+    expect(pasted).not.toBe(left);
+    expect(verificationCacheKey(claim, urls, "en", { articleText: `Harbour notes. ${claim}`, context })).toBe(pasted);
   });
 });
 

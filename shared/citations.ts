@@ -9,7 +9,7 @@ export interface EvidenceItem {
   url: string;
   title: string;
   snippet: string;
-  /** Present when the search provider returned one. Citation checks ignore it. */
+  /** Present when the search provider returned one. Used to prefer fresh evidence. */
   publishedAt?: string | null;
 }
 

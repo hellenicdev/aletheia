@@ -21,6 +21,16 @@ export function languageMatches(text: string, lang: UiLanguage): boolean {
   return latin >= greek;
 }
 
+const QUOTED_SPAN = /["“«][^"”»]*["”»]/g;
+
+/**
+ * The interface language applies to the wording around a quotation.
+ * The quotation itself stays in the evidence language and is not counted.
+ */
+export function wordingMatches(text: string, lang: UiLanguage): boolean {
+  return languageMatches(text.replace(QUOTED_SPAN, " "), lang);
+}
+
 export function languageName(lang: UiLanguage): string {
   return lang === "el" ? "Greek" : "English";
 }

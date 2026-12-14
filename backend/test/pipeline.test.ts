@@ -2638,6 +2638,246 @@ describe("handleRequest", () => {
     expect(searches[0]).toBe(first);
   });
 
+  it("gives the same verdict for an English claim when the interface is English or Greek", async () => {
+    const claim = "The Palisades nuclear plant received a $1 billion loan from the federal government.";
+    const quote = "Palisades received a $1.9 billion loan, not $1 billion.";
+    const page = "https://www.reuters.com/business/energy/palisades";
+    const labels: string[] = [];
+    for (const uiLanguage of ["en", "el"] as const) {
+      clearSearchCache();
+      const fetchImpl: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes("api.firecrawl.dev")) {
+          return new Response(
+            JSON.stringify({
+              success: true,
+              data: {
+                web: [
+                  {
+                    url: page,
+                    title: "Palisades loan",
+                    description: `${quote} The department published the figure.`,
+                  },
+                ],
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        const body = JSON.parse(String(init?.body)) as { messages: { content: string }[] };
+        const system = body.messages[0]?.content ?? "";
+        const user = body.messages[1]?.content ?? "";
+        const greek = system.includes("in Greek");
+        if (system.startsWith("TASK:segment")) {
+          return llmPayload(classifyPayload(user, () => ({ claimType: "checkable_factual", note: "A recorded claim." })));
+        }
+        if (system.startsWith("TASK:queries")) {
+          return llmPayload({ queries: [{ id: "s1", query: "Palisades loan 1 billion" }] });
+        }
+        if (system.startsWith("TASK:verify")) {
+          return llmPayload({
+            results: [
+              {
+                id: "s1",
+                label: "False",
+                confidence: 0.9,
+                explanation: greek
+                  ? `Η αναφορά λέει το αντίθετο: "${quote}"`
+                  : `The report says "${quote}"`,
+                sourceUrls: [page],
+                sources: [{ url: page, relevant: true }],
+              },
+            ],
+          });
+        }
+        if (system.startsWith("TASK:consistency")) return llmPayload({ contradictions: [] });
+        throw new Error(system.slice(0, 24));
+      };
+      const result = await analyze({ text: claim, uiLanguage }, { env, fetchImpl });
+      labels.push(result.segments[0]?.label ?? "");
+      if (uiLanguage === "el") expect(result.segments[0]?.explanation).toMatch(/[\u0370-\u03FF]/);
+    }
+    expect(labels).toEqual(["False", "False"]);
+  });
+
+  it("does not accept a verdict drafted in reasoning text", async () => {
+    const claim = "The council voted 7 to 2 on Monday and published the minutes for residents.";
+    let verifyCalls = 0;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("api.firecrawl.dev")) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: { web: [{ url: minutes.url, title: minutes.title, description: minutes.description }] },
+          }),
+          { status: 200 },
+        );
+      }
+      const body = JSON.parse(String(init?.body)) as { messages: { content: string }[] };
+      const system = body.messages[0]?.content ?? "";
+      const user = body.messages[1]?.content ?? "";
+      if (system.startsWith("TASK:segment")) {
+        return llmPayload(classifyPayload(user, () => ({ claimType: "checkable_factual", note: "A recorded claim." })));
+      }
+      if (system.startsWith("TASK:queries")) {
+        return llmPayload({ queries: [{ id: "s1", query: "council voted 7 to 2" }] });
+      }
+      if (system.startsWith("TASK:verify")) {
+        verifyCalls += 1;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  content: JSON.stringify({ results: [{ id: "s1", label: "True" }] }),
+                  reasoning_content: JSON.stringify({
+                    results: [
+                      {
+                        id: "s1",
+                        label: "True",
+                        confidence: 0.91,
+                        explanation: "The minutes record the vote from the reasoning draft.",
+                        sourceUrls: [minutes.url],
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (system.startsWith("TASK:consistency")) return llmPayload({ contradictions: [] });
+      throw new Error(system.slice(0, 24));
+    };
+    const result = await analyze({ text: claim, uiLanguage: "en" }, { env, fetchImpl });
+    expect(verifyCalls).toBe(2);
+    expect(result.segments[0]?.label).not.toBe("True");
+    expect(result.segments[0]?.unverifiableReason).toBe("check_failed");
+    expect(result.segments[0]?.explanation).not.toContain("reasoning draft");
+  });
+
+  it("searches with the generated query and falls back to the claim when generation fails", async () => {
+    const claim = "The council voted 7 to 2 on Monday and published the minutes for residents.";
+    const searches: string[] = [];
+    const run = async (failQueries: boolean) => {
+      clearSearchCache();
+      searches.length = 0;
+      const fetchImpl: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes("api.firecrawl.dev")) {
+          const body = JSON.parse(String(init?.body)) as { query?: string };
+          searches.push(body.query ?? "");
+          return new Response(JSON.stringify({ success: true, data: { web: [] } }), { status: 200 });
+        }
+        const body = JSON.parse(String(init?.body)) as { messages: { content: string }[] };
+        const system = body.messages[0]?.content ?? "";
+        const user = body.messages[1]?.content ?? "";
+        if (system.startsWith("TASK:segment")) {
+          return llmPayload(classifyPayload(user, () => ({ claimType: "checkable_factual", note: "A recorded claim." })));
+        }
+        if (system.startsWith("TASK:queries")) {
+          if (failQueries) return llmPayload("not json");
+          return llmPayload({ queries: [{ id: "s1", query: "harbour board tally 7 to 2" }] });
+        }
+        if (system.startsWith("TASK:verify")) {
+          const payload = JSON.parse(user) as { claims: { id: string }[] };
+          return llmPayload({
+            results: payload.claims.map((item) => ({
+              id: item.id,
+              label: "Unverifiable",
+              confidence: 0.4,
+              explanation: "No pages were retrieved.",
+              sourceUrls: [],
+            })),
+          });
+        }
+        if (system.startsWith("TASK:consistency")) return llmPayload({ contradictions: [] });
+        throw new Error(system.slice(0, 24));
+      };
+      await analyze({ text: claim, uiLanguage: "en" }, { env, fetchImpl });
+    };
+    await run(false);
+    expect(searches[0]).toContain("tally");
+    expect(searches[0]).toContain("7");
+    expect(searches[0]).not.toContain("residents");
+    await run(true);
+    expect(searches[0]).toContain("residents");
+    expect(searches[0]).not.toContain("tally");
+  });
+
+  it("passes evidence dates to the verifier and prefers a page near the event", async () => {
+    const claim = "The council voted 7 to 2 on 3 March 2026 and published the minutes for residents.";
+    let verifyUser = "";
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("api.firecrawl.dev")) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              web: [
+                {
+                  url: "https://example.com/old-minutes",
+                  title: "Old council minutes",
+                  description: "A 2019 budget note said the council voted 7 to 2 before this term.",
+                  metadata: { publishedTime: "2019-01-01T00:00:00Z" },
+                },
+                {
+                  url: "https://example.com/new-minutes",
+                  title: "New council minutes",
+                  description: "Harbour minutes from 4 March 2026 record that the council voted 7 to 2.",
+                  metadata: { publishedTime: "2026-03-04T00:00:00Z" },
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      const body = JSON.parse(String(init?.body)) as { messages: { content: string }[] };
+      const system = body.messages[0]?.content ?? "";
+      const user = body.messages[1]?.content ?? "";
+      if (system.startsWith("TASK:segment")) {
+        return llmPayload(classifyPayload(user, () => ({ claimType: "checkable_factual", note: "A recorded claim." })));
+      }
+      if (system.startsWith("TASK:queries")) {
+        return llmPayload({ queries: [{ id: "s1", query: "council voted 7 to 2 March 2026" }] });
+      }
+      if (system.startsWith("TASK:verify")) {
+        verifyUser = user;
+        const payload = JSON.parse(user) as { claims: { id: string; evidence: { url: string }[] }[] };
+        return llmPayload({
+          results: payload.claims.map((item) => ({
+            id: item.id,
+            label: "True",
+            confidence: 0.9,
+            explanation: "The minutes record the March 2026 vote.",
+            sourceUrls: item.evidence.map((entry) => entry.url),
+          })),
+        });
+      }
+      if (system.startsWith("TASK:consistency")) return llmPayload({ contradictions: [] });
+      throw new Error(system.slice(0, 24));
+    };
+    await analyze({ text: claim, uiLanguage: "en" }, { env, fetchImpl });
+    const payload = JSON.parse(verifyUser) as {
+      claims: { evidence: { url: string; publishedAt?: string; stale?: boolean }[] }[];
+    };
+    const evidence = payload.claims[0]?.evidence ?? [];
+    expect(evidence.map((item) => item.url)).toEqual([
+      "https://example.com/new-minutes",
+      "https://example.com/old-minutes",
+    ]);
+    expect(evidence[0]?.publishedAt).toBe("2026-03-04T00:00:00.000Z");
+    expect(evidence[0]?.stale).toBeUndefined();
+    expect(evidence[1]?.publishedAt).toBe("2019-01-01T00:00:00.000Z");
+    expect(evidence[1]?.stale).toBe(true);
+  });
+
   it("sends an error event when the request is aborted", async () => {
     const controller = new AbortController();
     const fetchImpl: typeof fetch = () => new Promise(() => {});

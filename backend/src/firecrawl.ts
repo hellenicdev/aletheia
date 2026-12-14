@@ -1,6 +1,7 @@
 import { cleanupArticle } from "../../shared/articleText";
 import { truncateAtBoundary } from "../../shared/sentences";
 import type { EvidenceItem } from "../../shared/citations";
+import { normaliseAnalysisUrl } from "./analysisCache";
 import { focusPassage, passageAddsFigure, passageMissesFigure } from "../../shared/passages";
 import { queryCacheKey } from "../../shared/query";
 import { BudgetExhausted, isBudgetExhausted } from "./budget";
@@ -511,12 +512,54 @@ export async function writeCachedQuery(claim: string, query: string, charge?: Ca
   await writePersisted(key, { query: clean }, charge);
 }
 
-export function verificationCacheKey(claim: string, urls: string[], language: string): string {
+export interface VerdictCacheScope {
+  /** Fetched article. Tracking parameters are folded away. */
+  articleUrl?: string | null;
+  /** Pasted article. Hashed when there is no URL. */
+  articleText?: string | null;
+  /** Surrounding paragraph for this claim. */
+  context?: string | null;
+}
+
+/**
+ * A verdict is reused only for the same claim in the same article context.
+ * The pipeline version is part of the key so a rule change drops old verdicts.
+ */
+export function verificationCacheKey(
+  claim: string,
+  urls: string[],
+  language: string,
+  scope: VerdictCacheScope = {},
+): string {
   const list = [...urls]
     .map((url) => url.trim())
     .filter(Boolean)
     .sort();
-  return `verify:v${PIPELINE_VERSION}:${language}:${claim.replace(/\s+/g, " ").trim()}\n${list.join("\n")}`;
+  const context = (scope.context ?? "").replace(/\s+/g, " ").trim();
+  return [
+    `verify:v${PIPELINE_VERSION}`,
+    language,
+    articleIdentity(scope),
+    context,
+    claim.replace(/\s+/g, " ").trim(),
+    list.join("\n"),
+  ].join("\n");
+}
+
+function articleIdentity(scope: VerdictCacheScope): string {
+  const url = scope.articleUrl?.trim();
+  if (url) return `url:${normaliseAnalysisUrl(url)}`;
+  const text = (scope.articleText ?? "").replace(/\s+/g, " ").trim();
+  return `text:${fnv1a(text)}`;
+}
+
+function fnv1a(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
 export async function readVerification(key: string, charge?: CacheCharge): Promise<CachedVerdict | null> {
@@ -609,6 +652,10 @@ interface Hit {
   description?: unknown;
   snippet?: unknown;
   markdown?: unknown;
+  publishedDate?: unknown;
+  published_date?: unknown;
+  date?: unknown;
+  metadata?: unknown;
 }
 
 function readHits(payload: Record<string, unknown>): Hit[] {
@@ -636,11 +683,29 @@ function toEvidence(hit: Hit, claim?: string, expand?: { used: number }): Eviden
     }
   }
   const snippet = [body, credit].filter(Boolean).join(" ").replace(/\s+/g, " ").trim().slice(0, 1500);
+  const publishedAt = hitPublishedAt(hit);
   return {
     url: hit.url,
     title: (stringValue(hit.title) || hit.url).replace(/\s+/g, " ").trim().slice(0, 180),
     snippet,
+    ...(publishedAt ? { publishedAt } : {}),
   };
+}
+
+function hitPublishedAt(hit: Hit): string | null {
+  const direct = [hit.publishedDate, hit.published_date, hit.date].find((value) => typeof value === "string");
+  if (typeof direct === "string") return normalizeDate(direct);
+  if (!isRecord(hit.metadata)) return null;
+  return normalizeDate(
+    metaString(hit.metadata, [
+      "publishedTime",
+      "article:published_time",
+      "article:publishedTime",
+      "datePublished",
+      "publishedDate",
+      "published_date",
+    ]),
+  );
 }
 
 /**
